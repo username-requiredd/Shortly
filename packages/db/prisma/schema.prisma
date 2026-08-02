@@ -1,0 +1,136 @@
+// Control-plane schema (Phase 0).
+//
+// Scope note: this file describes the *control plane* only — users, API keys, links,
+// domains. The event tables (click_events, click_rollups_*, link_uniques) are declarative
+// RANGE partitions with BRIN indexes, which Prisma's schema language cannot express, so
+// they arrive as raw SQL migrations in Phases 4 and 5. See docs/adr/.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Plan {
+  FREE
+  PRO
+}
+
+enum RateLimitTier {
+  ANONYMOUS
+  FREE
+  PRO
+}
+
+enum SslStatus {
+  PENDING
+  ACTIVE
+  FAILED
+}
+
+model User {
+  // uuidv7() is a plpgsql function created in the bootstrap migration. Time-ordered ids
+  // give sequential B-tree inserts instead of random-page dirtying. Postgres 17 has no
+  // built-in uuidv7(); it lands in 18.
+  id           String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  email        String   @unique @db.Citext
+  passwordHash String   @map("password_hash")
+  plan         Plan     @default(FREE)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  apiKeys ApiKey[]
+  domains Domain[]
+  links   Link[]
+
+  @@map("users")
+}
+
+model ApiKey {
+  id String @id @default(dbgenerated("uuidv7()")) @db.Uuid
+
+  userId String @map("user_id") @db.Uuid
+
+  // sha256 of the raw key. The raw key is shown once at creation and never stored.
+  keyHash String @unique @map("key_hash")
+
+  // First 8 characters, safe to display so a user can identify a key in the UI.
+  prefix String @db.VarChar(8)
+
+  name          String
+  lastUsedAt    DateTime?     @map("last_used_at") @db.Timestamptz(3)
+  revokedAt     DateTime?     @map("revoked_at") @db.Timestamptz(3)
+  rateLimitTier RateLimitTier @default(FREE) @map("rate_limit_tier")
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("api_keys")
+}
+
+model Link {
+  id String @id @default(dbgenerated("uuidv7()")) @db.Uuid
+
+  // Case-SENSITIVE, deliberately. The base62 alphabet uses both cases, so folding case
+  // (citext) would collapse `aB` and `Ab` into one code and cut the keyspace from 62^7
+  // to 36^7. Bitly is case-sensitive for the same reason. ADR 0001 covers this.
+  shortCode String @unique @map("short_code")
+
+  longUrl String @map("long_url") @db.VarChar(2048)
+
+  // Nullable: anonymous links are allowed.
+  userId String? @map("user_id") @db.Uuid
+
+  // Custom domains are schema-now / implement-later (PLAN.md D10). One nullable FK is
+  // the entire cost of keeping the door open.
+  domainId String? @map("domain_id") @db.Uuid
+
+  title String?
+  tags  String[] @default([])
+
+  // The three independent expiry mechanisms (brief §14). All are evaluated in the hot
+  // path from the cached payload — cache TTL is never the thing enforcing expiry.
+  expiresAt    DateTime? @map("expires_at") @db.Timestamptz(3)
+  maxClicks    Int?      @map("max_clicks")
+  passwordHash String?   @map("password_hash")
+
+  isActive Boolean @default(true) @map("is_active")
+
+  // Soft delete, so a short code is never silently reassigned to a different target.
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  // Denormalised, eventually consistent, written only by the aggregator — never by the
+  // redirect path. Deliberately NOT indexed: it is the only hot-updated column on this
+  // table, and covering it with an index would forfeit HOT updates and bloat the heap
+  // under aggregator load. Measured in docs/database-optimization.md (Phase 7).
+  clickCount Int @default(0) @map("click_count")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  domain Domain? @relation(fields: [domainId], references: [id], onDelete: SetNull)
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  // Dashboard list: a user's links, newest first, keyset-paginated.
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("links")
+}
+
+model Domain {
+  id          String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  hostname    String    @unique
+  userId      String    @map("user_id") @db.Uuid
+  verifiedAt  DateTime? @map("verified_at") @db.Timestamptz(3)
+  dnsTxtToken String    @map("dns_txt_token")
+  sslStatus   SslStatus @default(PENDING) @map("ssl_status")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  links Link[]
+
+  @@index([userId])
+  @@map("domains")
+}

@@ -1,0 +1,70 @@
+# Local development stack.
+#
+# Deliberately at the repo root rather than deploy/ (which brief §4 suggests) so that a
+# reviewer can clone and type `docker compose up` with no arguments. deploy/ holds the
+# things that are genuinely deploy artifacts: k8s manifests, CDN config, Grafana JSON.
+#
+# Phase 0 is Postgres + Redis only. Redpanda, MinIO, PgBouncer, Prometheus and Grafana
+# arrive in the phases that actually need them.
+
+name: shortly
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: shortly-postgres
+    restart: unless-stopped
+    # pg_stat_statements must be preloaded at server start; it cannot be enabled by a
+    # migration alone. It is on from Phase 0 so docs/database-optimization.md (Phase 7)
+    # has real top-N query evidence accumulated over the whole build, not just
+    # hand-picked EXPLAINs written after the fact.
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - max_connections=200
+      - -c
+      - track_io_timing=on
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-shortly}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shortly_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-shortly}
+    ports:
+      # 5434 on the host by default: developer machines frequently already run a native
+      # Postgres on 5432, and connecting to the wrong server surfaces as a confusing
+      # authentication failure rather than a connection refusal.
+      - '${POSTGRES_PORT:-5434}:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-shortly} -d ${POSTGRES_DB:-shortly}']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    # redis-stack-server rather than plain redis: it bundles RedisBloom, which the
+    # Phase 2 existence pre-check (BF.EXISTS) depends on.
+    image: redis/redis-stack-server:7.4.0-v3
+    container_name: shortly-redis
+    restart: unless-stopped
+    environment:
+      REDIS_ARGS: '--appendonly no --save ""'
+    ports:
+      - '${REDIS_PORT:-6379}:6379'
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ['CMD-SHELL', 'redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+volumes:
+  pgdata:
+  redisdata:

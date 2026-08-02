@@ -1,0 +1,39 @@
+{
+  "name": "shortly",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A Bitly-class link shortener: layered caching, a measured redirect hot path, and a schema that stays fast at 50M+ click rows.",
+  "license": "UNLICENSED",
+  "packageManager": "pnpm@9.15.4",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "lint": "turbo run lint",
+    "lint:fix": "turbo run lint -- --fix",
+    "format": "prettier --write \"**/*.{ts,tsx,mjs,json,md,yml,yaml}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,mjs,json,md,yml,yaml}\"",
+    "test": "turbo run test",
+    "dev": "turbo run dev",
+    "dev:up": "docker compose up -d",
+    "dev:down": "docker compose down",
+    "dev:reset": "docker compose down -v && docker compose up -d",
+    "dev:logs": "docker compose logs -f",
+    "db:migrate": "pnpm --filter @shortly/db migrate:dev",
+    "db:deploy": "pnpm --filter @shortly/db migrate:deploy",
+    "db:generate": "pnpm --filter @shortly/db generate",
+    "db:studio": "pnpm --filter @shortly/db studio"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.18.0",
+    "eslint": "^9.18.0",
+    "eslint-config-prettier": "^10.0.1",
+    "globals": "^16.0.0",
+    "prettier": "^3.4.2",
+    "turbo": "^2.3.3",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.20.0"
+  }
+}

@@ -1,0 +1,335 @@
+# shortly — Build Plan
+
+A Bitly-class link shortener. The point of the project is the **hot path** and the **pipeline behind it**: layered caching with real hit ratios, a redirect path with a measured p99 budget, and a schema that stays fast at 50M+ click rows with `EXPLAIN ANALYZE` evidence checked in.
+
+This file is the source of truth for progress. It is updated at the end of every phase.
+
+**Status:** Phase 0 complete. Next up: Phase 1 — core links.
+
+---
+
+## 1. Decisions locked
+
+| #   | Decision                     | Choice                                                                                                                                                                                              |
+| --- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Project name / package scope | `shortly`, packages are `@shortly/*`                                                                                                                                                                |
+| D2  | Prometheus metric prefix     | `shortly_*` (deviates from brief §18's `snip_*` — follows from D1)                                                                                                                                  |
+| D3  | Existing Nest scaffold       | Absorbed into `apps/api`; `package-lock.json` deleted, pnpm adopted                                                                                                                                 |
+| D4  | Dev runtime                  | Node 22 on the Windows host, infra in Docker. Benchmarks run fully containerised                                                                                                                    |
+| D5  | Kubernetes                   | Real `kind` cluster in Phase 7, manifests actually applied and screenshotted                                                                                                                        |
+| D6  | Cloud deploy                 | None. Local + kind only                                                                                                                                                                             |
+| D7  | Queue                        | Kafka via Redpanda. Chosen for **RAM footprint** (no JVM), not "no ZooKeeper" — Kafka 4.x is KRaft-only and single-process too                                                                      |
+| D8  | Analytics store              | Postgres rollups only. ClickHouse gets a "why we didn't" ADR, not an implementation                                                                                                                 |
+| D9  | Multi-tenancy                | Single-user. `links.user_id` is the entire tenancy model. No teams, members, or roles                                                                                                               |
+| D10 | Custom domains               | Schema now (`domains` table + nullable `links.domain_id`), implementation deferred indefinitely                                                                                                     |
+| D11 | Auth                         | `@node-rs/argon2` + `jose`, rolled in NestJS. **Not Lucia** (deprecated/sunset as a library), **not Auth.js** (Next-centric; the auth authority must be the API, which also serves API-key clients) |
+| D12 | Benchmark harness            | k6 as a container on the compose network. Never from the Windows host — Docker Desktop's port-forwarding proxy inflates latency and caps throughput                                                 |
+| D13 | k6 executor                  | `constant-arrival-rate` for all latency scenarios. `constant-vus` closes the loop on the SUT and produces systematically optimistic p99s (coordinated omission)                                     |
+| D14 | Benchmark isolation          | Every §2 target is measured as an isolated scenario, one at a time. Stated explicitly in BENCHMARKS.md                                                                                              |
+
+## 2. Hardware and the recalibrated target table
+
+**Bench machine:** Intel i7-1255U (2 P-cores + 8 E-cores, 12 threads, 15 W mobile), 15.7 GB RAM, Windows 11.
+**Docker Desktop VM:** 12 CPUs, 7.6 GB RAM (to be raised to ~11 GB via `.wslconfig` before Phase 5). 96 GB free disk.
+
+This is a thermally-throttled laptop part with only two fast cores. Throughput degrades measurably after ~30 s of sustained load, so **every latency scenario runs 3× with warmup discarded, and reports median plus spread.** A single run here is noise, not a measurement.
+
+| Metric                                 | Target (brief §2)  | Risk on this box                                                                                     |
+| -------------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------- |
+| Redirect p50, cache hit                | < 3 ms             | Low                                                                                                  |
+| Redirect p99, cache hit                | < 15 ms            | Medium — sensitive to co-resident load and thermal throttle                                          |
+| Redirect p99, cache miss               | < 60 ms            | Low                                                                                                  |
+| Sustained RPS, single node             | ≥ 5,000 @ < 1% err | **Medium.** Likely on the L1-hit path, borderline on the L2/Redis-hit path. Both reported separately |
+| Cache hit ratio, Zipfian(1.1)          | ≥ 98%              | Low — property of workload and cache size, not hardware                                              |
+| DB queries on cache-hit redirect       | 0                  | Low — asserted in a test, not benchmarked                                                            |
+| Click ingest                           | ≥ 10,000 ev/s      | **Isolated only.** Not concurrent with a 5k RPS redirect run                                         |
+| Event → visible in analytics           | < 5 s p95          | Low                                                                                                  |
+| Analytics, 30-day series over 50M rows | < 200 ms p95       | Low — reads hit rollups, which are small                                                             |
+| Event loss on clean shutdown           | 0                  | Low                                                                                                  |
+| Availability with Redis down           | 100%               | Low                                                                                                  |
+| 1 → 4 pod scaling                      | linear-ish         | **High.** Expect saturation around 2 pods with the load generator co-resident                        |
+
+**Reframed deliverable:** §16's scaling curve becomes **"scaling curve + bottleneck analysis."** "We scaled to N pods then flattened, here is the CPU breakdown proving why" is a stronger artifact than a suspiciously clean 4× line on a 12-thread laptop.
+
+**50M-row seed:** ~200 B/row → ~10 GB heap + ~4 GB indexes. Expect **30–60 min**, not "minutes". `pnpm seed:bulk` will be resumable and scale-parametrized (`--rows`) so iteration happens at 5M and the full 50M runs once. Note: the WSL2 vhdx does not shrink after the data is dropped.
+
+## 3. Open items — blocking
+
+Provisional defaults are in force unless overridden; nothing here blocks Phase 0.
+
+| #   | Question                                                                            | Provisional default                                                                                               |
+| --- | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| O1  | `GET /workspace/stats` (§11) conflicts with D9 "no multi-tenancy"                   | Implement as `GET /me/stats` = aggregate across the calling user's links                                          |
+| O2  | MaxMind GeoLite2 licence key — free signup, cannot be done on your behalf           | Ship a tiny checked-in test `.mmdb` for tests; document as bring-your-own-key. **Blocks full Phase 4 enrichment** |
+| O3  | Google Safe Browsing API key (GCP project required)                                 | Feature-flagged off by default, manual blocklist still active                                                     |
+| O4  | Git is **2.14.2 (2017)** — predates `git switch`/`git restore`/`init.defaultBranch` | Recommend upgrading. Not blocking                                                                                 |
+| O5  | HEAD is `master`; PR target convention is `main`                                    | Rename to `main` at the Phase 0 commit unless told otherwise                                                      |
+| O6  | GitHub remote — push as we go, or stay local?                                       | Stay local until you say otherwise                                                                                |
+| O7  | Phase cadence                                                                       | Hard-stop after each phase's DoD and wait for you                                                                 |
+
+## 4. Working agreement
+
+- **One phase per session.** No jumping ahead.
+- **End of each phase:** tests green, `docker compose up` works from a clean clone, docs updated, PLAN.md checkboxes ticked, **one squashed commit** with a real message.
+- **No performance claim without a number.** If it isn't in `docs/BENCHMARKS.md` with a git SHA, a date, and the hardware spec, it does not go in the README.
+- **Every non-obvious decision gets an ADR** in `docs/adr/NNNN-title.md` (context → options → decision → consequences), under a page.
+- **No speculative abstraction.** No interface with one implementation, no repository layer wrapping Prisma, no plugin system.
+- **Push back when the brief is wrong** before implementing, not after.
+
+## 5. Benchmark protocol
+
+Codified once, applied everywhere, restated in BENCHMARKS.md:
+
+1. k6 runs as a container on the compose network. Never from the Windows host.
+2. `constant-arrival-rate` executor for latency; `ramping-arrival-rate` for the knee curve.
+3. 30 s warmup discarded, then 3 × 60 s runs. Report **median of the three, plus min/max spread.**
+4. One scenario at a time. Nothing else running on the machine.
+5. Every results row records: git SHA, date, hardware spec, Docker VM allocation, scenario file.
+6. Server-side latency (histogram from `shortly_redirect_duration_seconds`) is reported alongside client-side k6 latency. Divergence between them _is_ the coordinated-omission / queueing story.
+
+---
+
+# Phases
+
+## Phase 0 — Foundation
+
+- [x] pnpm workspace + Turborepo, `apps/*` and `packages/*` per brief §4
+- [x] Absorb existing Nest scaffold into `apps/api`; delete `package-lock.json`
+- [x] Node 22 pinned (`.nvmrc`, `engines`, `packageManager`)
+- [x] TypeScript 5.x strict, `noUncheckedIndexedAccess: true`, shared base tsconfig
+- [x] ESLint + Prettier, one config at root
+- [x] `docker compose up`: Postgres 17 + Redis 7.4 (RedisBloom) only
+- [x] `pg_stat_statements` enabled from day one (feeds §17 later)
+- [x] Prisma schema v1 + first migration
+- [x] `/health/live` and `/health/ready` with **different meanings** (process alive vs. deps reachable)
+- [x] CI skeleton: lint → typecheck → build
+- [x] gitleaks in CI, `.env.example` committed
+- [x] `PLAN.md`, `README.md` stub, `docs/adr/` seeded
+
+**DoD:** clean clone → `pnpm i` → `docker compose up` → migrations run → `/health/ready` green. CI passes.
+
+**Verified locally:**
+
+| Check                           | Result                                                                                                                                           |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pnpm lint`                     | clean                                                                                                                                            |
+| `pnpm typecheck`                | 3/3 tasks pass                                                                                                                                   |
+| `pnpm build`                    | 2/2 tasks pass                                                                                                                                   |
+| `pnpm test`                     | 5/5 pass (`parseEnv`)                                                                                                                            |
+| Migrations                      | `bootstrap` + `init` applied; 4 tables created                                                                                                   |
+| `uuidv7()`                      | version nibble `7`, RFC 9562 variant bits, monotonic across ms                                                                                   |
+| `/health/live`                  | `200 {"status":"alive"}`                                                                                                                         |
+| `/health/ready` (all up)        | `200`, per-dependency latencies                                                                                                                  |
+| `/health/ready` (Redis stopped) | `503 not_ready`, Postgres still `up`, process alive, recovers with no restart                                                                    |
+| Clean clone                     | `git clone` to a temp dir → `install --frozen-lockfile` → `format:check` → `lint` → `typecheck` → `build` → `test` → `migrate deploy`, all green |
+
+CI itself is unverified — it has never run, because there is no remote yet (open item O6).
+
+The clean-clone run was worth doing rather than trusting the working tree: it caught
+two build-ordering bugs CI would have hit on its first run. In a fresh checkout neither
+the generated Prisma client nor `@shortly/db`'s declaration output exists, so imports
+from them degrade to `any` and the type-aware lint rules fire. Fixed by generating the
+client in `postinstall` and making `lint` a turbo task with the same `^build` dependency
+`typecheck` already had.
+
+**Deviations from the phase spec, and why:**
+
+- **Postgres is published on host port `5434`, not `5432`.** This machine runs a native
+  PostgreSQL 18 Windows service that owns 5432, so `localhost:5432` reached the wrong
+  server and Prisma failed with `P1000` — an auth error that looks exactly like a
+  credentials bug. Moving our published port is less invasive than stopping their
+  service and makes the repo portable. Container-internal port is unchanged.
+- **`docker-compose.yml` is at the repo root**, not `deploy/` as brief §4 suggests, so
+  `docker compose up` works with no `-f` argument. `deploy/` is reserved for k8s, CDN
+  config and Grafana JSON.
+- **Host Node is still v20.20.2.** `engines` pins `>=22` and `.nvmrc` says 22, but
+  `engine-strict` is off, so installs warn rather than fail. Nothing in the stack
+  requires 22 yet; this must be resolved before Phase 2 benchmarking, since runtime
+  version is part of the benchmark record.
+
+## Phase 1 — Core links
+
+- [ ] Shortcode codec: Redis `INCRBY` block reservation (1,000 IDs/instance) → bijective obfuscation → base62
+- [ ] Property-based tests (fast-check): round-trips over the full range, never emits a blocklisted code
+- [ ] Codec microbenchmark (expect nanoseconds — measured, not asserted)
+- [ ] Reserved-word blocklist + profanity filter + min length for custom aliases
+- [ ] Collision retry: up to 3× on Postgres `23505`
+- [ ] Links CRUD via NestJS/Fastify
+- [ ] `apps/redirect`: standalone Fastify, **DB read only, no cache yet**
+- [ ] k6 baseline recorded — the "before" number everything else is measured against
+- [ ] ADR: shortcode strategy (counter+obfuscation vs random-retry vs hash-of-URL; enumeration attack + birthday math)
+- [ ] ADR: UUIDv7 vs UUIDv4
+- [ ] ADR: separate redirect service
+- [ ] ADR: 302 not 301
+
+**DoD:** link created via API redirects correctly; baseline in BENCHMARKS.md.
+
+## Phase 2 — Caching
+
+- [ ] L1 in-process LRU (~10k entries, 5 s TTL)
+- [ ] L2 Redis, resolved payload (not the DB row) — pre-computed so the hot path does no post-processing
+- [ ] Negative caching (`__MISS__`, 60 s)
+- [ ] RedisBloom `BF.EXISTS` pre-check
+- [ ] In-process singleflight (`Map<string, Promise>`). Cross-instance Redis lock **only if measured to be needed**
+- [ ] TTL jitter (`base + rand(0, 0.2×base)`)
+- [ ] Stale-while-revalidate
+- [ ] Invalidation: Redis delete + pub/sub L1 broadcast; race handled via version field or delayed second delete
+- [ ] JSON vs msgpack — **measure before choosing**
+- [ ] Query-count test asserting **0 DB queries** on a cache hit
+- [ ] Chaos: kill Redis mid-load, assert zero 5xx (fail-open)
+- [ ] **Four-row before/after table:** no cache → L2 only → L1+L2 → L1+L2+SWR
+- [ ] `bench/redirect-hot.js` (Zipfian α=1.1 over 100k links — write the generator; uniform load makes the cache look fake)
+- [ ] `bench/redirect-cold.js`, `bench/redirect-scan.js`
+- [ ] **Cold-start-under-load scenario** (empty L1, traffic flowing — the scenario singleflight/SWR actually exist for)
+- [ ] Latency-vs-throughput knee curve (p99 at 1k/2k/5k/8k RPS)
+- [ ] `docs/caching-layers.md` with the full key schema and header matrix
+- [ ] ADR: fail-open cache policy
+
+**DoD:** 0 DB queries on cache hit (asserted); four-row table exists; Redis-down chaos passes.
+
+## Phase 3 — Rate limiting + expiry
+
+- [ ] Token bucket in a single atomic Lua script
+- [ ] Sliding-window-counter also implemented and benchmarked against it
+- [ ] Scopes: per-IP, per-API-key, per-user, global breaker
+- [ ] Tiers: anon 10/hr, free 100/day, pro 10k/day. Redirects limited loosely and per-IP only
+- [ ] IETF headers (`RateLimit-*`) + `Retry-After`
+- [ ] Fail open on Redis error, with metric + log
+- [ ] Concurrency test: 50 connections, assert **exact** not approximate
+- [ ] Expiry: `expires_at`, `max_clicks` (via Redis hot counter), `password_hash` — all enforced from the **cached payload**, never via cache TTL
+- [ ] Password interstitial `/p/:code` + short-lived signed cookie
+- [ ] `410 Gone` with a branded page (not 404)
+- [ ] Nightly sweeper: flip `is_active`, purge cache
+- [ ] ADR: token bucket vs sliding window
+
+**DoD:** concurrent limiter test is exact; all three expiry types enforced from cache.
+
+## Phase 4 — Event pipeline
+
+- [ ] In-process ring buffer + batched producer (500 events / 200 ms, `acks=1`, lz4, `linger.ms=50`)
+- [ ] Drop-oldest on full buffer + `shortly_events_dropped_total`. **Never block the redirect**
+- [ ] SIGTERM: stop accepting → drain buffer → flush producer → exit
+- [ ] Redpanda + console in compose; topics `clicks.raw` (12 partitions, key=`link_id`), `clicks.enriched`, `clicks.dlq`
+- [ ] `packages/events`: zod + versioned JSON schema; every event carries `event_id` (ULID), `schema_version`, `occurred_at`, `received_at`
+- [ ] Ingest consumer: batch → dedupe (`SET NX EX 3600`) → enrich → COPY/multi-row insert → produce enriched → **commit offsets after the DB write**
+- [ ] Geo via in-memory GeoLite2 mmdb; validated proxy chain (never trust raw `X-Forwarded-For`)
+- [ ] UA parse + bot classification (store `is_bot` + `bot_reason`, don't drop)
+- [ ] `ip_hash` = sha256(ip + daily-rotating salt). Raw IP exists only in memory
+- [ ] `click_events` RANGE-partitioned monthly; partition pre-creation job
+- [ ] Backpressure: pause consumer when the write queue backs up
+- [ ] DLQ + `pnpm dlq:replay --topic --since`
+- [ ] Consumer lag metric + alert rule
+- [ ] Test: zero loss on SIGTERM; duplicate replay changes nothing; **`kill -9` proves at-least-once redelivery**
+- [ ] `docs/privacy.md`
+- [ ] ADR: Kafka vs RabbitMQ (replay, partition-keyed ordering, lag-as-HPA-signal)
+
+**DoD:** 10k events/sec sustained (isolated); zero loss on SIGTERM; duplicate replay is a no-op.
+
+## Phase 5 — Aggregation + analytics
+
+- [ ] Aggregator: 1-min tumbling windows in memory → upserts into rollups + `PFADD` HLL + `links.click_count`
+- [ ] `click_rollups_hourly`, `click_rollups_daily`, `link_uniques` (raw SQL migrations)
+- [ ] Late/out-of-order events land in the correct historical bucket — verified by replay test
+- [ ] Retention: raw 90 d, hourly 13 mo, daily forever. Configurable + pruning job
+- [ ] `pnpm seed:bulk --rows` — resumable, COPY-based, Zipfian link distribution, 50M rows
+- [ ] Raise Docker VM to ~11 GB before this phase
+- [ ] Analytics endpoints, **rollups only** — falling back to raw events for a UI query is a bug
+- [ ] `data_freshness_seconds` on every response
+- [ ] Timezone-aware bucketing (`AT TIME ZONE`)
+- [ ] 60 s Redis cache on breakdowns, keyed on full query params
+- [ ] Keyset pagination; streamed CSV export
+- [ ] `?include_bots=false` as the default
+
+**DoD:** 50M rows seeded; analytics < 200 ms p95; out-of-order replay produces correct totals.
+
+## Phase 6 — Dashboard + QR
+
+- [ ] Next.js 15 App Router, React 19, Tailwind, TanStack Query, Recharts
+- [ ] Link list (search/filter/tags), per-link detail, time series, geo choropleth, breakdowns
+- [ ] Live click ticker (SSE or polling)
+- [ ] Bulk CSV import/export, API key management
+- [ ] QR: on-demand SVG/PNG, content-addressed cache key = sha256(all render params), bytes in MinIO, URL in Redis
+- [ ] `public, max-age=31536000, immutable` + strong ETag
+- [ ] EC level M default, forced H when a logo is overlaid
+- [ ] Test: generated QR **decodes back** to the correct short URL
+- [ ] Playwright e2e: create link → hit it → click appears in dashboard
+
+**DoD:** e2e passes end to end; QR decodes correctly. _Clean and dense is the bar — polish does not eat Phase 7._
+
+## Phase 7 — Scale + observability
+
+- [ ] PgBouncer transaction mode; Prisma `?pgbouncer=true&connection_limit=1`, prepared statements disabled
+- [ ] Read replica routing via explicit helper (two pools, no magic)
+- [ ] `kind` cluster; deployments/services/HPAs/PDBs/configmaps/ingress **actually applied**
+- [ ] Redirect HPA on RPS (custom metric), ingest HPA on consumer lag
+- [ ] `preStop` + `terminationGracePeriodSeconds` long enough to drain the buffer
+- [ ] Migrations as a k8s Job, never on app boot
+- [ ] Full OTel tracing, context propagated **through Kafka headers** (redirect → produce → ingest → aggregate)
+- [ ] Tuned histogram buckets (defaults are useless at this latency)
+- [ ] Sampled redirect logging (logging every redirect at 5k RPS is its own outage)
+- [ ] Grafana dashboards committed as JSON: "hot path" + "pipeline"
+- [ ] Alerts: hit ratio < 90%, lag > 10k, p99 > 50 ms, DLQ non-empty, drops > 0
+- [ ] `docs/database-optimization.md` — see §17 checklist below
+- [ ] 1→N pod scaling curve **+ bottleneck analysis**
+- [ ] `docs/RUNBOOK.md`, `docs/threat-model.md`
+- [ ] README rewritten: lead with the numbers, Mermaid diagram, Grafana + trace screenshots
+
+### §17 database-optimization checklist
+
+- [ ] Redirect lookup: `EXPLAIN (ANALYZE, BUFFERS)`, prove index-only scan with a covering index, before/after timing
+- [ ] Partition pruning: with and without the partition key in the predicate (show the failure mode)
+- [ ] BRIN vs btree on `occurred_at`: `pg_relation_size` comparison + range-scan timing
+- [ ] Rollups vs raw aggregation: same query both ways (expect 2–3 orders of magnitude)
+- [ ] Keyset vs OFFSET: page 1 vs page 5,000 (show the cliff)
+- [ ] N+1 elimination: naive loop measured, then lateral join — both kept in `bench/`
+- [ ] Connection pool sweep 5/10/25/50/100: throughput + p99, explain why PgBouncer fixes it
+- [ ] Bulk insert: COPY vs multi-row INSERT vs row-by-row, rows/sec each
+- [ ] **HOT updates + fillfactor on `links.click_count`** — the one hot-updated column; any covering index kills HOT and bloats the table
+- [ ] **PgBouncer prepared-statement trap, measured** — throughput with/without, two rows
+- [ ] **`work_mem` and sort spill** — plan going from external merge sort to in-memory quicksort
+- [ ] **Indexes deliberately not created, and why** — every index taxes writes
+- [ ] `pg_stat_statements` top-N evidence (not just hand-picked EXPLAINs)
+- [ ] Autovacuum on the append-only partitioned table — _three sentences on freeze thresholds, not a session_
+
+### §19 load-test checklist
+
+- [ ] `redirect-hot.js`, `redirect-cold.js`, `redirect-scan.js`, `create-links.js`, `mixed.js` (95/4/1)
+- [ ] `chaos.sh`: kill Redis, then Kafka, asserting SLOs through each. _DB-replica chaos optional — expensive on 7.6 GB for the signal_
+- [ ] k6 thresholds as pass/fail, wired to a nightly CI job
+- [ ] BENCHMARKS.md: results per scenario with hardware, git SHA, date, methodology
+
+**DoD:** `docs/database-optimization.md` complete with real `EXPLAIN ANALYZE` output; Grafana screenshots in README; kind pods running.
+
+## Phase 8 — Stretch (only if 0–7 are genuinely done)
+
+- [ ] Cloudflare Worker edge redirect via Workers KV, origin-vs-edge latency comparison
+- [ ] Custom domains with automated SSL
+- [ ] ~~ClickHouse~~ — descoped to an ADR (D8)
+
+---
+
+## ADR index
+
+| #    | Title                                               | Phase |
+| ---- | --------------------------------------------------- | ----- |
+| 0001 | Shortcode strategy: counter + obfuscation           | 1     |
+| 0002 | UUIDv7 over UUIDv4                                  | 1     |
+| 0003 | Separate redirect service from the API              | 1     |
+| 0004 | 302 not 301                                         | 1     |
+| 0005 | Fail-open cache policy                              | 2     |
+| 0006 | Token bucket vs sliding window                      | 3     |
+| 0007 | Kafka (Redpanda) over RabbitMQ                      | 4     |
+| 0008 | Postgres rollups over ClickHouse                    | 5     |
+| 0009 | Auth: rolled on argon2 + jose, not Lucia or Auth.js | —     |
+
+## Risk register
+
+| Risk                                          | Mitigation                                                                                    |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| 5k RPS unreachable with k6 co-resident        | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint |
+| Thermal throttling skews latency              | 3 runs, warmup discarded, median + spread, quiet machine                                      |
+| 7.6 GB VM too small for 50M rows              | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                      |
+| Scaling curve flattens at 2 pods              | Reframed as bottleneck analysis — a better artifact anyway                                    |
+| Phase 6 polish eats Phase 7                   | Explicit guardrail: clean and dense is the bar                                                |
+| MaxMind key unavailable (O2)                  | Checked-in test mmdb + bring-your-own-key docs                                                |
+| Docker Desktop port-proxy corrupts benchmarks | D12: k6 containerised on the compose network                                                  |

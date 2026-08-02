@@ -1,0 +1,15 @@
+# Normalise to LF in the repository. This is not cosmetic: bench/chaos.sh and the
+# container entrypoints added in later phases run inside Linux images, and a CRLF
+# shebang line fails with a confusing "no such file or directory".
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.sql  text eol=lf
+
+# Windows-native scripts must keep CRLF.
+*.ps1  text eol=crlf
+*.cmd  text eol=crlf
+*.bat  text eol=crlf
+
+# Generated; noisy in diffs and never hand-edited.
+pnpm-lock.yaml -diff linguist-generated
