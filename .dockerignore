@@ -1,0 +1,14 @@
+**/node_modules
+**/dist
+**/coverage
+**/.turbo
+**/*.tsbuildinfo
+.git
+.github
+bench/data
+bench/results
+docs
+*.md
+.env
+.env.*
+!.env.example

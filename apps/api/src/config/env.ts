@@ -7,6 +7,9 @@ const envSchema = z.object({
   API_PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url(),
+  // Origin the redirect service answers on. Used to build shortUrl in responses, and to
+  // refuse links that point back at us.
+  PUBLIC_BASE_URL: z.string().url().default('http://localhost:8080'),
 });
 
 export type Env = Readonly<z.infer<typeof envSchema>>;

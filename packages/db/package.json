@@ -16,21 +16,26 @@
   ],
   "scripts": {
     "postinstall": "prisma generate",
-    "build": "prisma generate && tsc -p tsconfig.json",
+    "build": "prisma generate && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "eslint src --config ../../eslint.config.mjs",
+    "lint": "eslint src scripts --config ../../eslint.config.mjs",
     "generate": "prisma generate",
     "migrate:dev": "dotenv -e ../../.env -- prisma migrate dev",
     "migrate:deploy": "dotenv -e ../../.env -- prisma migrate deploy",
     "migrate:status": "dotenv -e ../../.env -- prisma migrate status",
+    "seed:links": "dotenv -e ../../.env -- tsx scripts/seed-links.ts",
     "studio": "dotenv -e ../../.env -- prisma studio"
   },
   "dependencies": {
     "@prisma/client": "^6.2.1"
   },
   "devDependencies": {
+    "@shortly/core": "workspace:*",
+    "@types/node": "^22.10.7",
     "dotenv-cli": "^8.0.0",
+    "ioredis": "^5.4.2",
     "prisma": "^6.2.1",
+    "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   }
 }

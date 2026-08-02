@@ -16,6 +16,10 @@ async function bootstrap(): Promise<void> {
     new FastifyAdapter({ logger: false }),
   );
 
+  // Health probes stay unversioned at the root: they are consumed by Kubernetes, not by
+  // API clients, and an orchestrator should never have to care what version the API is on.
+  app.setGlobalPrefix('api/v1', { exclude: ['health/live', 'health/ready'] });
+
   // Wires SIGTERM through to onModuleDestroy. Phase 4 depends on this to drain the
   // in-memory event buffer before the process exits.
   app.enableShutdownHooks();

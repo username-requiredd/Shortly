@@ -24,7 +24,10 @@
     "db:migrate": "pnpm --filter @shortly/db migrate:dev",
     "db:deploy": "pnpm --filter @shortly/db migrate:deploy",
     "db:generate": "pnpm --filter @shortly/db generate",
-    "db:studio": "pnpm --filter @shortly/db studio"
+    "db:studio": "pnpm --filter @shortly/db studio",
+    "seed": "pnpm --filter @shortly/db seed:links",
+    "bench:codec": "node bench/codec.mjs",
+    "bench:redirect": "pwsh -File bench/run-baseline.ps1"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",

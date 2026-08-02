@@ -65,6 +65,73 @@ services:
       retries: 20
       start_period: 5s
 
+  redirect:
+    build:
+      context: .
+      dockerfile: apps/redirect/Dockerfile
+    container_name: shortly-redirect
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      REDIRECT_PORT: 8080
+      # Service name, not localhost:5434 — inside the network this reaches the container
+      # directly rather than going back out through the host port publish.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-shortly}:${POSTGRES_PASSWORD:-shortly_local_dev}@postgres:5432/${POSTGRES_DB:-shortly}?schema=public
+      REDIRECT_DB_POOL_SIZE: ${REDIRECT_DB_POOL_SIZE:-10}
+    ports:
+      - '${REDIRECT_PORT:-8080}:8080'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "require('http').get('http://127.0.0.1:8080/health/ready',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    container_name: shortly-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      API_PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-shortly}:${POSTGRES_PASSWORD:-shortly_local_dev}@postgres:5432/${POSTGRES_DB:-shortly}?schema=public
+      REDIS_URL: redis://redis:6379
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+    ports:
+      - '${API_PORT:-3000}:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Load generator. Runs on this network so measurements never cross Docker Desktop's
+  # host port proxy, which adds a userspace hop and would silently corrupt every latency
+  # number in docs/BENCHMARKS.md.
+  #
+  #   docker compose --profile bench run --rm k6 run /bench/redirect-baseline.js
+  k6:
+    image: grafana/k6:0.55.0
+    profiles: ['bench']
+    environment:
+      TARGET: http://redirect:8080
+    volumes:
+      - ./bench:/bench
+    depends_on:
+      redirect:
+        condition: service_healthy
+
 volumes:
   pgdata:
   redisdata:

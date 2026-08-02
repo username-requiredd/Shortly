@@ -43,7 +43,8 @@ coverage/
 .env.*
 !.env.example
 
-# benchmark output that is regenerated, not authored
+# benchmark input and output that is regenerated, not authored
+bench/data/
 bench/results/raw/
 
 # temp

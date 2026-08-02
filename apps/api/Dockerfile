@@ -1,0 +1,33 @@
+# Build context is the repo root. See apps/redirect/Dockerfile for why this is a single
+# stage for now.
+FROM node:22-alpine
+
+RUN corepack enable
+WORKDIR /repo
+
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc ./
+COPY apps/api/package.json apps/api/
+COPY apps/redirect/package.json apps/redirect/
+COPY packages/core/package.json packages/core/
+COPY packages/db/package.json packages/db/
+COPY packages/db/prisma packages/db/prisma
+
+RUN pnpm install --frozen-lockfile
+
+COPY tsconfig.base.json ./
+COPY packages/core packages/core
+COPY packages/db packages/db
+COPY apps/api apps/api
+
+RUN pnpm --filter @shortly/core build \
+  && pnpm --filter @shortly/db build \
+  && pnpm --filter @shortly/api build
+
+ENV NODE_ENV=production
+EXPOSE 3000
+
+# Migrations are never run on boot. They are an explicit step (`pnpm db:migrate`
+# locally, a Job before rollout in k8s) so that starting a second replica cannot race
+# a schema change.
+USER node
+CMD ["node", "apps/api/dist/main.js"]

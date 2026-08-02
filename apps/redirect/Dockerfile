@@ -1,0 +1,34 @@
+# Build context is the repo root, not this directory — pnpm needs the workspace manifest
+# and lockfile to resolve @shortly/core.
+#
+# Single stage on purpose for now. These images exist so benchmarks run inside the
+# compose network rather than through Docker Desktop's host port proxy, which inflates
+# latency and caps throughput enough to make every number wrong. Image size is not on
+# the critical path; Phase 7 slims this down when the k8s manifests need it.
+FROM node:22-alpine
+
+RUN corepack enable
+WORKDIR /repo
+
+# Manifests first so the dependency layer caches independently of source changes.
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc ./
+COPY apps/api/package.json apps/api/
+COPY apps/redirect/package.json apps/redirect/
+COPY packages/core/package.json packages/core/
+COPY packages/db/package.json packages/db/
+# @shortly/db's postinstall runs `prisma generate`, which needs the schema present.
+COPY packages/db/prisma packages/db/prisma
+
+RUN pnpm install --frozen-lockfile
+
+COPY tsconfig.base.json ./
+COPY packages/core packages/core
+COPY apps/redirect apps/redirect
+
+RUN pnpm --filter @shortly/core build && pnpm --filter @shortly/redirect build
+
+ENV NODE_ENV=production
+EXPOSE 8080
+
+USER node
+CMD ["node", "apps/redirect/dist/main.js"]

@@ -4,7 +4,7 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 0 complete. Next up: Phase 1 — core links.
+**Status:** Phase 1 complete. Next up: Phase 2 — caching.
 
 ---
 
@@ -149,23 +149,54 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 
 ## Phase 1 — Core links
 
-- [ ] Shortcode codec: Redis `INCRBY` block reservation (1,000 IDs/instance) → bijective obfuscation → base62
-- [ ] Property-based tests (fast-check): round-trips over the full range, never emits a blocklisted code
-- [ ] Codec microbenchmark (expect nanoseconds — measured, not asserted)
-- [ ] Reserved-word blocklist + profanity filter + min length for custom aliases
-- [ ] Collision retry: up to 3× on Postgres `23505`
-- [ ] Links CRUD via NestJS/Fastify
-- [ ] `apps/redirect`: standalone Fastify, **DB read only, no cache yet**
-- [ ] k6 baseline recorded — the "before" number everything else is measured against
-- [ ] ADR: shortcode strategy (counter+obfuscation vs random-retry vs hash-of-URL; enumeration attack + birthday math)
-- [ ] ADR: UUIDv7 vs UUIDv4
-- [ ] ADR: separate redirect service
-- [ ] ADR: 302 not 301
+- [x] Shortcode codec: Redis `INCRBY` block reservation (1,000 IDs/instance) → bijective obfuscation → base62
+- [x] Property-based tests (fast-check): round-trips over the full range, never emits a blocklisted code
+- [x] Codec microbenchmark (expect nanoseconds — measured, not asserted)
+- [x] Reserved-word blocklist + profanity filter + min length for custom aliases
+- [x] Collision retry: up to 3× on Postgres `23505`
+- [x] Links CRUD via NestJS/Fastify
+- [x] `apps/redirect`: standalone Fastify, **DB read only, no cache yet**
+- [x] k6 baseline recorded — the "before" number everything else is measured against
+- [x] ADR: shortcode strategy (counter+obfuscation vs random-retry vs hash-of-URL; enumeration attack + birthday math)
+- [x] ADR: UUIDv7 vs UUIDv4
+- [x] ADR: separate redirect service
+- [x] ADR: 302 not 301
 
 **DoD:** link created via API redirects correctly; baseline in BENCHMARKS.md.
 
+**Verified:**
+
+| Check                | Result                                                                                       |
+| -------------------- | -------------------------------------------------------------------------------------------- |
+| DoD                  | `POST /api/v1/links` → `iCsq2SS` → `GET :8080/iCsq2SS` → `302` to the right destination      |
+| Tests                | 102 pass (82 core incl. property tests, 13 api, 7 redirect)                                  |
+| Codec                | 449 ns encode / 356 ns decode, 2.2M ops/sec                                                  |
+| Baseline             | p50 1.13 ms, p99 47.2 ms @ 1,000 rps, 0 errors; ceiling ~2,300–2,600 rps                     |
+| Open-redirect guards | `javascript:`, `file:`, `169.254.169.254`, private ranges, embedded credentials all rejected |
+| Alias rules          | reserved / profane / too-short rejected; duplicate returns `409`                             |
+| Lifecycle            | deactivate → `410`, soft delete → `404`                                                      |
+| Keyset pagination    | cursor round-trips across pages                                                              |
+
+**Deviations and caveats:**
+
+- **The baseline is 2 runs, not 3.** The Docker daemon became unresponsive partway through
+  the third; the two completed runs are reported with their spread rather than dressed up
+  as a full series. Re-run before Phase 2 draws its comparison.
+- **The codec is enumerable by anyone who reads the repo.** The multiplier and offset are
+  public constants, so a code can be decoded to its id and the successor computed. This
+  defeats casual enumeration only. Documented fully in ADR 0001; mitigations are per-IP
+  rate limiting (Phase 3) and password-protected links (Phase 3), or moving the constants
+  into a deployment secret if link privacy ever becomes a requirement.
+- **Expiry fields are not accepted by the API yet.** `expires_at`, `max_clicks` and
+  `password_hash` exist in the schema but nothing enforces them until Phase 3, and
+  accepting a field the system then ignores is worse than not accepting it.
+- **No auth.** All links are anonymous (`user_id` null). Auth is unscheduled (D11).
+- ADRs 0002 and 0003 argue from theory; both name the measurement that would settle them
+  and both are listed in the Phase 7 checklist.
+
 ## Phase 2 — Caching
 
+- [ ] **First, before anything else:** re-run the Phase 1 baseline as a clean 3 × 60 s series. The recorded number is 2 runs — the Docker daemon wedged mid-series — and the four-row before/after table is worthless if its first row does not match the protocol. Requires a Docker Desktop restart, which stops the user's unrelated containers, so ask first.
 - [ ] L1 in-process LRU (~10k entries, 5 s TTL)
 - [ ] L2 Redis, resolved payload (not the DB row) — pre-computed so the hot path does no post-processing
 - [ ] Negative caching (`__MISS__`, 60 s)
@@ -289,6 +320,8 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 - [ ] **`work_mem` and sort spill** — plan going from external merge sort to in-memory quicksort
 - [ ] **Indexes deliberately not created, and why** — every index taxes writes
 - [ ] `pg_stat_statements` top-N evidence (not just hand-picked EXPLAINs)
+- [ ] **UUIDv7 vs UUIDv4 insert throughput** — settles ADR 0002, which currently argues from theory
+- [ ] **Redirect-in-Nest vs standalone** (RSS, startup, p99 under load) — settles ADR 0003's central claim
 - [ ] Autovacuum on the append-only partitioned table — _three sentences on freeze thresholds, not a session_
 
 ### §19 load-test checklist
