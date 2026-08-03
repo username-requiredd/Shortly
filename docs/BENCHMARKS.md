@@ -13,93 +13,202 @@ in the README that is not in this file first.
 | Docker VM | 12 CPUs, 7.6 GB RAM                                                  |
 | Node      | v20.20.2 on the host; **v22** inside the containers under test       |
 | Postgres  | 17.10 (alpine), `shared_buffers` at the image default                |
+| Redis     | redis-stack-server 7.4, no persistence                               |
+| Dataset   | 99,997 links                                                         |
 
-**This is a thermally throttled laptop, not a server.** Sustained throughput degrades
-after roughly 30 seconds of load. Every latency figure below is therefore the median of
-three 60-second runs with a 20-second warmup discarded, and the min–max spread is reported
-alongside. A single run on this machine is noise.
+Latency figures are the **median of three 60-second runs** with a 20-second warmup
+discarded, min–max spread in brackets. The load generator runs as a container on the
+compose network, never against a published host port. All latency scenarios use k6's
+`constant-arrival-rate` executor. [`bench/README.md`](../bench/README.md) explains why
+each of those is not optional.
 
-The load generator runs as a container on the compose network. It is never pointed at a
-published host port, because Docker Desktop proxies those through userspace and the added
-hop would corrupt every latency number here.
+---
 
-All latency scenarios use k6's `constant-arrival-rate` executor. See
-[`bench/README.md`](../bench/README.md) for why that choice is not optional.
+## A correction, and why it is at the top
+
+The Phase 1 baseline first recorded here was wrong by two orders of magnitude in the tail,
+and wrong in the pessimistic direction. **The load generator was the bottleneck, not the
+service.**
+
+k6 tags every request with its URL by default. Because the URL contains the short code,
+each request created its own time series: k6 warned about passing 100,000 unique series
+and climbed beyond 400,000 mid-run. Its metrics engine saturated, it dropped iterations,
+it spun up 663 VUs chasing an offered rate it could not sustain, and it reported its own
+queueing delay as server latency.
+
+Adding `tags: { name: 'redirect' }` groups them under one series. Same service, same
+commit, same offered rate:
+
+|              | Untagged (wrong) | Tagged (correct) |
+| ------------ | ---------------: | ---------------: |
+| p50          |          1.65 ms |      **0.97 ms** |
+| p99          |         850.6 ms |      **5.05 ms** |
+| Achieved rps |              976 |        **1,000** |
+| Peak VUs     |              663 |            **7** |
+
+Two conclusions drawn in Phase 1 are withdrawn: that the service degraded under sustained
+load, and that a 20-second run understated the tail by ~4×. Neither was thermal
+throttling. It was k6's metric cardinality growing with run length — a plausible-sounding
+story produced entirely by an instrument fault. A benchmark harness is code, and
+unverified code lies confidently.
 
 ---
 
 ## Phase 1 — the uncached baseline
 
-This is the "before" number. Every redirect is a database round trip: no in-process
-cache, no Redis, no Bloom filter, no singleflight. Phase 2's caching work is measured
-against this and nothing here may change once recorded.
+No L1, no L2, no Bloom filter. Every request is a database round trip.
+Uniform random access over the whole key space — the honest worst case for an uncached
+system, and it avoids letting Postgres' own buffer cache flatter the "before" number.
 
-- **Workload:** uniform random over 99,997 seeded links
-- **Service:** `apps/redirect`, single container, `REDIRECT_DB_POOL_SIZE=10`
-- **Script:** `bench/redirect-baseline.js`
-- **Commit:** Phase 1
+Script: `bench/redirect-baseline.js` · pool size 10
 
 ### Latency at 1,000 rps
 
-**2 × 60 s runs, not the 3 the protocol calls for.** The third run was lost when the
-Docker daemon stopped responding partway through the series; the two that completed are
-reported as-is rather than being quietly presented as a full series. This should be re-run
-as a clean three-run series before Phase 2's comparison is drawn against it.
-
-| Metric       | Median (min–max)       |
-| ------------ | ---------------------- |
-| p50 latency  | 1.13 ms (1.07–1.19)    |
-| p95 latency  | 4.81 ms (3.60–6.01)    |
-| p99 latency  | 47.19 ms (35.56–58.83) |
-| max latency  | 185.9 ms (117.1–254.7) |
-| Achieved rps | 1,000 (999–1,000)      |
-| Error rate   | 0.00%                  |
-
-**The p99 spread is the story here.** The 20-second exploratory run at this same rate
-reported a p99 of 10 ms. Over 60 seconds it degrades to 47 ms, and the two runs disagree
-by a factor of 1.7 (35.6 vs 58.8 ms). That is thermal throttling and sustained-load
-behaviour on a 15 W laptop part, and it is exactly why the protocol discards a warmup and
-reports spread rather than a single number. A 20-second benchmark on this machine would
-have published a number 4.7× better than the system actually sustains.
-
-p50 is stable and genuinely fast — a single indexed lookup with no cache costs about a
-millisecond. The tail is where an uncached design shows.
+| Metric       | Median (min–max)     |
+| ------------ | -------------------- |
+| p50          | 0.97 ms (0.92–0.97)  |
+| p95          | 1.99 ms (1.93–2.11)  |
+| p99          | 5.05 ms (4.12–10.66) |
+| max          | 58.0 ms (35.6–91.5)  |
+| Achieved rps | 1,000                |
+| Error rate   | 0.00%                |
 
 ### The knee curve
 
-Exploratory single 20-second runs at increasing offered rates, used to locate where the
-uncached service falls over. Not the three-run protocol — these are for shape, not for
-citation, and as the previous section shows, 20 seconds understates the tail by roughly
-4× on this hardware. Treat the achieved-rps column as meaningful and the latency columns
-as optimistic.
+Exploratory single 20-second runs. For shape, not for citation.
 
-| Offered rps | Achieved rps |     p50 |     p95 |     p99 |    max | errors |
-| ----------: | -----------: | ------: | ------: | ------: | -----: | -----: |
-|       1,000 |        1,000 | 1.00 ms | 2.43 ms | 10.0 ms | 108 ms |     0% |
-|       2,000 |        1,967 | 2.51 ms |  155 ms |  259 ms | 584 ms |     0% |
-|       3,000 |        2,255 |  441 ms |  1.20 s |  2.27 s | 2.75 s |     0% |
-|       4,000 |        2,595 |  652 ms |  1.01 s |  2.22 s | 2.63 s |     0% |
+| Offered rps | Achieved rps |     p50 |     p95 |     p99 | dropped |
+| ----------: | -----------: | ------: | ------: | ------: | ------: |
+|       1,000 |        1,000 | 0.97 ms | 1.99 ms | 5.05 ms |       0 |
+|       2,000 |        2,000 | 1.04 ms | 5.90 ms | 20.3 ms |       0 |
+|       4,000 |        2,432 |  724 ms |  1.11 s |  2.56 s |  29,769 |
+|       6,000 |        2,956 |  553 ms |  813 ms |  2.47 s |  59,364 |
+|       8,000 |        2,854 |  600 ms |  961 ms |  2.48 s | 101,172 |
+|      10,000 |        2,715 |  606 ms |  1.17 s |  2.25 s | 141,826 |
 
-**Read this table for the achieved column, not the error column.** The service never
-returned a single 5xx at any offered rate. It simply stopped keeping up: at 3,000 offered
-it delivered 2,255, and the requests that could not be served promptly queued instead of
-failing. Latency, not errors, is the signal that the system is past its limit.
+**Read the achieved column, not the error column.** The service never returned a single
+5xx at any offered rate. It stopped keeping up instead: past ~2,000 rps requests queue
+rather than fail, and the achieved rate plateaus near 2,900 however hard it is pushed.
 
-The ceiling is roughly **2,300–2,600 rps uncached**, against a project target of 5,000.
-The p99 target of 60 ms on a cache miss holds comfortably at 1,000 rps and is violated by
-a factor of four at 2,000.
+The uncached ceiling is **~2,900 rps**. The most likely constraint is the ten-connection
+pool capping concurrent in-flight queries — a hypothesis, not a finding, and the pool
+sweep in Phase 7 is what will settle it.
 
-The most likely constraint is the connection pool: ten pooled connections cap the system
-at ten concurrent in-flight queries, so beyond ~2,000 rps requests wait for a connection
-rather than for Postgres. That is a hypothesis, not a finding — the pool-size sweep in
-Phase 7 (`docs/database-optimization.md`) is what will confirm or refute it.
+---
+
+## Phase 2 — what each cache layer is worth
+
+The same Zipfian(α=1.1) workload against four configurations of the same image.
+Script: `bench/redirect-hot.js` · runner: `bench/run-layers.ps1` · 1,000 rps · 3 × 60 s
+
+Rows 2–4 use a **10-second L2 TTL** rather than the production hour. At an hour nothing
+expires inside a 60-second run, so rows 3 and 4 would be identical by construction and the
+SWR path would never execute. Ten seconds makes expiry happen often enough to measure.
+
+| Configuration   |     p50 |     p95 |      p99 | DB queries / 200k requests | Hit ratio |
+| --------------- | ------: | ------: | -------: | -------------------------: | --------: |
+| No cache        | 1.22 ms | 3.07 ms | 12.80 ms |                    197,658 |        0% |
+| L2 only (Redis) | 0.85 ms | 2.57 ms |  5.01 ms |                     17,228 |     91.4% |
+| L1 + L2         | 0.54 ms | 2.01 ms |  3.26 ms |                     17,410 |     91.3% |
+| L1 + L2 + SWR   | 0.56 ms | 2.08 ms |  3.26 ms |                     17,428 |     91.3% |
+
+**p99 improves 3.9× and database load drops 11.5×.** The two additions that paid:
+
+- **L2** removes 91% of database queries. That is the load-shedding win: Postgres goes
+  from 197,658 queries to 17,228 for identical traffic.
+- **L1** is the latency win. It does not reduce database queries at all — L2 had already
+  absorbed those — but it removes a network round trip from two thirds of requests, and
+  p50 drops 36% while p99 drops another 35%.
+
+**SWR made no measurable difference, and that is the honest result.** p99 was 3.26 ms
+either way. The counters explain it: only 27 of 200,003 requests hit a stale entry, so
+the path barely executed. Serving 27 requests differently cannot move a percentile. SWR
+is kept because its value appears when a _hot_ key expires under heavy concurrency — the
+scenario it exists for — and that scenario is not what a 60-second run at 1,000 rps
+against a 100k-link Zipfian produces. **Claiming a benefit here would be inventing one.**
+
+Note also the no-cache row: 197,658 queries for 200,004 requests. Singleflight collapsed
+~2,300 concurrent duplicates before any cache existed at all.
+
+### Hit ratio at production TTLs
+
+The table above understates hit ratio because of its deliberately short TTL. Measured
+separately with defaults (1 h L2, 5 s L1), counters diffed either side of the run so the
+warmup does not pollute them — `bench/run-hitratio.ps1`:
+
+| Warm period | Resolves | L1 hits | L2 hits | DB queries | Hit ratio |
+| ----------: | -------: | ------: | ------: | ---------: | --------: |
+|        40 s |   60,001 |  38,732 |  12,640 |      8,629 |    87.98% |
+|       240 s |   60,000 |  38,574 |  17,571 |      3,855 |    93.58% |
+
+**The ≥98% target was not met, and the measurement window is why.** Hit ratio is still
+climbing steeply with warm time — six points gained and database queries more than halved
+between the two runs. Every first touch of a link is necessarily a miss, and a Zipfian
+tail over 100k links keeps producing first touches for far longer than four minutes at
+1,000 rps. A cache that has been warm for hours would sit much higher; a four-minute warm
+period is simply not steady state.
+
+What can be said honestly: 93.6% and rising, with the trend measured rather than asserted.
+Reaching a defensible 98% number needs a warm period long enough that first touches stop
+dominating, and that run has not been done.
+
+### Enumeration scan — the Bloom filter
+
+Codes that do not exist, drawn from the same alphabet and length as real ones so the
+in-process shape check cannot reject them. Script: `bench/redirect-scan.js`, 1,000 rps, 60 s.
+
+| Metric                       |    Value |
+| ---------------------------- | -------: |
+| Requests                     |   60,000 |
+| Rejected by the Bloom filter |   59,999 |
+| **Database queries**         |    **1** |
+| p99                          | 13.59 ms |
+
+An attacker walking the key space costs this system **one database query per 60,000
+requests**. Without the filter every one of those is an index lookup. This is the single
+most convincing number in the caching work, and it is the difference between a cache that
+protects the links that exist and one that also protects the database from the links that
+do not.
+
+The one query is a Bloom false positive, comfortably inside the configured 0.1% error
+rate. A false positive costs exactly one query that would have happened anyway; there are
+no false negatives, which is the only property the read path depends on.
+
+### Chaos: Redis killed mid-load
+
+`bench/chaos-redis.ps1` — 500 rps of Zipfian traffic, Redis stopped from 25 s to 45 s of a
+60-second run.
+
+| Metric                   |  Result |
+| ------------------------ | ------: |
+| 5xx responses            |   **0** |
+| Non-302 answers          |   **0** |
+| p99 across the whole run | 6.60 ms |
+| Checks passed            | 100.00% |
+
+**This test failed the first time, and finding that was the point.**
+
+The first run reported `server_errors: 0` but **`wrong_answers: 23.77%`** — 7,132 requests
+answered incorrectly. The cause was the exact hazard written up in
+[ADR 0005](adr/0005-fail-open-cache-policy.md) before the code was written, present in the
+code anyway: Redis here runs without persistence, so restarting it brings it back empty.
+`bf:codes` and its readiness marker were gone, but `bloomEnabled` had been latched `true`
+at startup and was never re-evaluated. `BF.EXISTS` against a filter that no longer exists
+returns 0 — "definitely absent" — so the service confidently 404-ed valid links.
+
+A cache failure that produces _wrong answers_ rather than slow ones is the worst category
+of cache bug, and single-request testing could not see it: with Redis merely stopped, a
+`curl` returned a correct 302 every time. It only appeared when Redis came back.
+
+Two changes fixed it: the pre-check latches off on any Redis error, and the client
+re-verifies readiness on every reconnect rather than only at boot. There is now a
+regression test that reproduces the empty-restart sequence.
 
 ---
 
 ## Short code codec
 
-`bench/codec.mjs`, 2,000,000 iterations after a 200,000-iteration warmup, on the host
-(Node v20.20.2).
+`bench/codec.mjs`, 2,000,000 iterations after a 200,000-iteration warmup.
 
 | Operation         | ns/op |   ops/sec |
 | ----------------- | ----: | --------: |
@@ -107,24 +216,44 @@ Phase 7 (`docs/database-optimization.md`) is what will confirm or refute it.
 | `decodeShortCode` |   356 | 2,808,448 |
 
 Sub-microsecond, but not the single-digit nanoseconds the brief anticipated. The cost is
-BigInt arithmetic, which is unavoidable here: the keyspace is 62⁷ and the multiplier is
-of similar magnitude, so the product exceeds 2⁵³ and cannot be computed in doubles.
+BigInt arithmetic, which is unavoidable: the keyspace is 62⁷ and the multiplier is of
+similar magnitude, so the product exceeds 2⁵³ and cannot be computed in doubles.
 
-This does not matter. The codec runs once per link _creation_, roughly 1% of traffic, and
-449 ns sits next to a database INSERT three orders of magnitude larger. A Feistel network
-over Numbers with cycle-walking would be several times faster and considerably harder to
-prove bijective. See [ADR 0001](adr/0001-shortcode-strategy.md).
+It does not matter. The codec runs once per link _creation_, ~1% of traffic, next to a
+database INSERT three orders of magnitude larger.
+
+## Serialisation: JSON, not msgpack
+
+Brief §8 says to use msgpack "if benchmarks show JSON parse is meaningful; measure before
+choosing". `bench/serialization.mjs`, 1,000,000 iterations, on the real payload shape.
+
+| Operation        | ns/op |
+| ---------------- | ----: |
+| `JSON.stringify` | 1,484 |
+| `JSON.parse`     |   837 |
+| `msgpack encode` | 2,236 |
+| `msgpack decode` | 1,459 |
+
+JSON is **1.5× faster to encode and 1.7× faster to decode**. msgpack is 13% smaller (164 B
+vs 189 B), which does not buy anything here — these payloads are nowhere near a network
+MTU or a memory limit.
+
+`JSON.parse` is native C++ inside V8 and is very hard to beat from JavaScript. Adopting a
+dependency to become slower would have been a poor trade, so the cache uses JSON. The
+measurement is the deliverable; the dependency is not adopted.
 
 ---
 
 ## Not yet measured
 
-Recorded here so that the gaps are visible rather than implied:
+Recorded so the gaps are visible rather than implied:
 
-- **UUIDv7 vs UUIDv4 insert throughput.** [ADR 0002](adr/0002-uuidv7-over-uuidv4.md) argues
-  from theory. Needs 50M rows to show the difference — Phase 7.
-- **The separate-service claim.** [ADR 0003](adr/0003-separate-redirect-service.md) asserts
-  a latency and footprint benefit over serving redirects from the Nest app. No
-  like-for-like comparison has been run — Phase 7.
-- **Connection pool sizing.** The knee-curve bottleneck above is a hypothesis — Phase 7.
-- **Cache hit ratio, stampede behaviour, Redis-down degradation** — Phase 2.
+- **Hit ratio at true steady state.** 93.6% and climbing after four minutes of warm-up;
+  the ≥98% target needs a much longer warm period to test honestly.
+- **UUIDv7 vs UUIDv4 insert throughput.** [ADR 0002](adr/0002-uuidv7-over-uuidv4.md)
+  argues from theory. Needs 50M rows — Phase 7.
+- **The separate-service claim.** [ADR 0003](adr/0003-separate-redirect-service.md)
+  asserts a latency and footprint benefit with no like-for-like comparison — Phase 7.
+- **Connection pool sizing.** The knee-curve bottleneck is a hypothesis — Phase 7.
+- **Cold start under load**, and the cross-instance stampede that a Redis lock would
+  address. Singleflight is per-process; the multi-instance case is untested.

@@ -4,28 +4,40 @@ A Bitly-class link shortener, built to demonstrate three things with evidence ra
 adjectives: **layered caching**, a **measured redirect hot path**, and a **schema that
 stays fast at 50M+ click rows**.
 
-> **Status: Phase 1 of 8 — core links.** The rule for this repo: if a number is not in
+> **Status: Phase 2 of 8 — caching.** The rule for this repo: if a number is not in
 > [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with hardware, method, and a reproducible
 > script in [`bench/`](bench/), it does not appear here. See [`PLAN.md`](PLAN.md) for the
 > full plan and the target table.
 
-## Where it is today
+## What the cache is worth
 
-The uncached baseline, measured so that the caching work in Phase 2 has something honest
-to be compared against. Single container, 100k links, uniform random access, every
-request a database round trip.
+The same Zipfian workload against four configurations of the same image. 1,000 rps,
+median of three 60-second runs.
 
-|                          | Measured                    | Phase 2 target      |
-| ------------------------ | --------------------------- | ------------------- |
-| Redirect p50 @ 1,000 rps | **1.13 ms**                 | < 3 ms (cache hit)  |
-| Redirect p99 @ 1,000 rps | **47.2 ms**                 | < 15 ms (cache hit) |
-| Throughput ceiling       | **~2,300–2,600 rps**        | ≥ 5,000 rps         |
-| Errors under load        | **0%** at every rate tested | < 1%                |
+| Configuration | p50     | p99      | DB queries / 200k requests |
+| ------------- | ------- | -------- | -------------------------- |
+| No cache      | 1.22 ms | 12.80 ms | 197,658                    |
+| L2 only       | 0.85 ms | 5.01 ms  | 17,228                     |
+| L1 + L2       | 0.54 ms | 3.26 ms  | 17,410                     |
+| L1 + L2 + SWR | 0.56 ms | 3.26 ms  | 17,428                     |
 
-Two caveats, stated up front because they matter more than the numbers: the p99 figure is
-the median of **two** 60-second runs rather than three (the Docker daemon wedged mid-series),
-and the runs disagree by a factor of 1.7 — a 15 W laptop under sustained load is a noisy
-instrument. `docs/BENCHMARKS.md` records the spread rather than hiding it.
+**p99 improves 3.9× and database load drops 11.5×.** L2 does the load shedding; L1 does
+the latency. Stale-while-revalidate made no measurable difference at this scale and is
+[reported as such](docs/BENCHMARKS.md) rather than credited with a benefit it did not
+demonstrate.
+
+Two other results worth pulling out:
+
+- **An enumeration scan of 60,000 non-existent codes costs one database query.** The Bloom
+  filter rejected 59,999 of them. Without it, every one is an index lookup.
+- **Redis can be killed mid-load with zero wrong answers and zero 5xx** — verified by
+  `bench/chaos-redis.ps1`, which failed the first time and found a real bug: a Redis
+  restart brought back an empty Bloom filter, and the cached "filter is ready" flag made
+  the service 404 valid links. See [ADR 0005](docs/adr/0005-fail-open-cache-policy.md).
+
+Not met: the ≥98% cache hit ratio target. Measured 93.6% and still climbing after four
+minutes of warm-up — the window is too short for a Zipfian tail over 100k links, and
+`docs/BENCHMARKS.md` shows the trend rather than rounding up.
 
 ## Quickstart
 

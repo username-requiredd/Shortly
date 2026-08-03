@@ -13,6 +13,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
+import { bloomReadyKey, cacheKeys } from '@shortly/cache';
 import { encodeShortCode, isDisallowedCode } from '@shortly/core';
 import Redis from 'ioredis';
 
@@ -84,6 +85,8 @@ async function main(): Promise<void> {
       await redis.set(ID_COUNTER_KEY, count);
     }
 
+    await populateBloomFilter(redis, codes);
+
     const seconds = ((Date.now() - startedAt) / 1_000).toFixed(1);
     process.stdout.write(
       `\nseeded ${codes.length} links in ${seconds}s\n` +
@@ -94,6 +97,38 @@ async function main(): Promise<void> {
     await prisma.$disconnect();
     redis.disconnect();
   }
+}
+
+/**
+ * Fills the Bloom filter and then, only once every code is in, writes the readiness
+ * marker that lets readers trust its negatives.
+ *
+ * The ordering matters more than it looks. A reader that trusts a half-populated filter
+ * answers "definitely absent" for links that exist — turning a cache optimisation into a
+ * 404 for real traffic. The marker is written last and separately for exactly that
+ * reason; see LinkCache.enableBloomIfReady.
+ */
+async function populateBloomFilter(redis: Redis, codes: string[]): Promise<void> {
+  const CHUNK = 1_000;
+
+  try {
+    // 0.1% false positives at a million codes. A false positive costs one database query
+    // that we were going to make anyway; there are no false negatives, which is the only
+    // property the read path depends on.
+    await redis.call('BF.RESERVE', cacheKeys.bloomCodes, '0.001', '1000000');
+  } catch (error) {
+    // Already reserved is the normal case on a re-run.
+    if (!String(error).toLowerCase().includes('exists')) {
+      throw error;
+    }
+  }
+
+  for (let i = 0; i < codes.length; i += CHUNK) {
+    await redis.call('BF.MADD', cacheKeys.bloomCodes, ...codes.slice(i, i + CHUNK));
+  }
+
+  await redis.set(bloomReadyKey(), '1');
+  process.stdout.write(`bloom filter populated with ${codes.length} codes and marked ready\n`);
 }
 
 void main().catch((error: unknown) => {

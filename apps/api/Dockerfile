@@ -8,6 +8,7 @@ WORKDIR /repo
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc ./
 COPY apps/api/package.json apps/api/
 COPY apps/redirect/package.json apps/redirect/
+COPY packages/cache/package.json packages/cache/
 COPY packages/core/package.json packages/core/
 COPY packages/db/package.json packages/db/
 COPY packages/db/prisma packages/db/prisma
@@ -15,11 +16,13 @@ COPY packages/db/prisma packages/db/prisma
 RUN pnpm install --frozen-lockfile
 
 COPY tsconfig.base.json ./
+COPY packages/cache packages/cache
 COPY packages/core packages/core
 COPY packages/db packages/db
 COPY apps/api apps/api
 
 RUN pnpm --filter @shortly/core build \
+  && pnpm --filter @shortly/cache build \
   && pnpm --filter @shortly/db build \
   && pnpm --filter @shortly/api build
 

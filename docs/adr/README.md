@@ -16,6 +16,7 @@ Use [`0000-template.md`](0000-template.md) as the starting point.
 | [0002](0002-uuidv7-over-uuidv4.md)        | UUIDv7 primary keys, not UUIDv4           | accepted | 1     |
 | [0003](0003-separate-redirect-service.md) | Redirect path as a separate service       | accepted | 1     |
 | [0004](0004-302-not-301.md)               | 302 with `no-store`, not 301              | accepted | 1     |
+| [0005](0005-fail-open-cache-policy.md)    | The cache fails open, with one exception  | accepted | 2     |
 
 ## Planned
 
@@ -23,7 +24,6 @@ These are committed to in `PLAN.md` and will be written in the phase that produc
 
 | #    | Title                            | Phase |
 | ---- | -------------------------------- | ----- |
-| 0005 | Fail-open cache policy           | 2     |
 | 0006 | Token bucket over sliding window | 3     |
 | 0007 | Kafka (Redpanda) over RabbitMQ   | 4     |
 | 0008 | Postgres rollups over ClickHouse | 5     |

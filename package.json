@@ -27,10 +27,12 @@
     "db:studio": "pnpm --filter @shortly/db studio",
     "seed": "pnpm --filter @shortly/db seed:links",
     "bench:codec": "node bench/codec.mjs",
+    "bench:serialization": "node bench/serialization.mjs",
     "bench:redirect": "pwsh -File bench/run-baseline.ps1"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",
+    "@msgpack/msgpack": "^3.0.0",
     "eslint": "^9.18.0",
     "eslint-config-prettier": "^10.0.1",
     "globals": "^16.0.0",

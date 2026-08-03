@@ -4,7 +4,7 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 1 complete. Next up: Phase 2 — caching.
+**Status:** Phase 2 complete. Next up: Phase 3 — rate limiting + expiry.
 
 ---
 
@@ -171,7 +171,7 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 | DoD                  | `POST /api/v1/links` → `iCsq2SS` → `GET :8080/iCsq2SS` → `302` to the right destination      |
 | Tests                | 102 pass (82 core incl. property tests, 13 api, 7 redirect)                                  |
 | Codec                | 449 ns encode / 356 ns decode, 2.2M ops/sec                                                  |
-| Baseline             | p50 1.13 ms, p99 47.2 ms @ 1,000 rps, 0 errors; ceiling ~2,300–2,600 rps                     |
+| Baseline             | ~~p50 1.13 ms, p99 47.2 ms; ceiling 2,300–2,600 rps~~ — **superseded**, see Phase 2          |
 | Open-redirect guards | `javascript:`, `file:`, `169.254.169.254`, private ranges, embedded credentials all rejected |
 | Alias rules          | reserved / profane / too-short rejected; duplicate returns `409`                             |
 | Lifecycle            | deactivate → `410`, soft delete → `404`                                                      |
@@ -179,9 +179,12 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 
 **Deviations and caveats:**
 
-- **The baseline is 2 runs, not 3.** The Docker daemon became unresponsive partway through
-  the third; the two completed runs are reported with their spread rather than dressed up
-  as a full series. Re-run before Phase 2 draws its comparison.
+- **The Phase 1 baseline numbers were wrong and have been withdrawn.** Re-measuring them at
+  the start of Phase 2 revealed that k6 was tagging each request with its own URL, creating
+  one time series per short code. Its metrics engine, not the service, was the bottleneck.
+  Corrected figures are p50 0.97 ms / p99 5.05 ms / ceiling ~2,900 rps. Two conclusions
+  drawn from the bad data — sustained-load degradation and "20 s understates the tail by
+  4×" — are also withdrawn. Full account in `docs/BENCHMARKS.md`.
 - **The codec is enumerable by anyone who reads the repo.** The multiplier and offset are
   public constants, so a code can be decoded to its id and the successor computed. This
   defeats casual enumeration only. Documented fully in ADR 0001; mitigations are per-IP
@@ -196,30 +199,66 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 
 ## Phase 2 — Caching
 
-- [ ] **First, before anything else:** re-run the Phase 1 baseline as a clean 3 × 60 s series. The recorded number is 2 runs — the Docker daemon wedged mid-series — and the four-row before/after table is worthless if its first row does not match the protocol. Requires a Docker Desktop restart, which stops the user's unrelated containers, so ask first.
-- [ ] L1 in-process LRU (~10k entries, 5 s TTL)
-- [ ] L2 Redis, resolved payload (not the DB row) — pre-computed so the hot path does no post-processing
-- [ ] Negative caching (`__MISS__`, 60 s)
-- [ ] RedisBloom `BF.EXISTS` pre-check
-- [ ] In-process singleflight (`Map<string, Promise>`). Cross-instance Redis lock **only if measured to be needed**
-- [ ] TTL jitter (`base + rand(0, 0.2×base)`)
-- [ ] Stale-while-revalidate
-- [ ] Invalidation: Redis delete + pub/sub L1 broadcast; race handled via version field or delayed second delete
-- [ ] JSON vs msgpack — **measure before choosing**
-- [ ] Query-count test asserting **0 DB queries** on a cache hit
-- [ ] Chaos: kill Redis mid-load, assert zero 5xx (fail-open)
-- [ ] **Four-row before/after table:** no cache → L2 only → L1+L2 → L1+L2+SWR
-- [ ] `bench/redirect-hot.js` (Zipfian α=1.1 over 100k links — write the generator; uniform load makes the cache look fake)
-- [ ] `bench/redirect-cold.js`, `bench/redirect-scan.js`
-- [ ] **Cold-start-under-load scenario** (empty L1, traffic flowing — the scenario singleflight/SWR actually exist for)
-- [ ] Latency-vs-throughput knee curve (p99 at 1k/2k/5k/8k RPS)
-- [ ] `docs/caching-layers.md` with the full key schema and header matrix
-- [ ] ADR: fail-open cache policy
+- [x] **First, before anything else:** re-run the Phase 1 baseline as a clean 3 × 60 s series. _Done — and it exposed a harness bug that had corrupted every Phase 1 number (see below)._
+- [x] L1 in-process LRU (~10k entries, 5 s TTL)
+- [x] L2 Redis, resolved payload (not the DB row) — pre-computed so the hot path does no post-processing
+- [x] Negative caching (`__MISS__`, 60 s)
+- [x] RedisBloom `BF.EXISTS` pre-check
+- [x] In-process singleflight (`Map<string, Promise>`). Cross-instance Redis lock **only if measured to be needed** — not needed, not built
+- [x] TTL jitter (`base + rand(0, 0.2×base)`)
+- [x] Stale-while-revalidate
+- [x] Invalidation: Redis delete + pub/sub L1 broadcast; race handled via delayed second delete
+- [x] JSON vs msgpack — **measured**; JSON wins 1.5–1.7×, msgpack not adopted
+- [x] Query-count test asserting **0 DB queries** on a cache hit
+- [x] Chaos: kill Redis mid-load, assert zero 5xx (fail-open) — **found a real bug, see below**
+- [x] **Four-row before/after table:** no cache → L2 only → L1+L2 → L1+L2+SWR
+- [x] `bench/redirect-hot.js` (Zipfian α=1.1 over 100k links, generator in `bench/lib/zipf.js`)
+- [x] `bench/redirect-scan.js`; `redirect-baseline.js` serves as the uniform/cold workload
+- [ ] **Cold-start-under-load scenario** — not done, see deviations
+- [x] Latency-vs-throughput knee curve
+- [x] `docs/caching-layers.md` with the full key schema and header matrix
+- [x] ADR: fail-open cache policy
 
-**DoD:** 0 DB queries on cache hit (asserted); four-row table exists; Redis-down chaos passes.
+**DoD:** 0 DB queries on cache hit (asserted); four-row table exists; Redis-down chaos passes. **All three met.**
+
+**Verified:**
+
+| Check               | Result                                                                          |
+| ------------------- | ------------------------------------------------------------------------------- |
+| Tests               | 136 pass (33 cache, 82 core, 13 api, 8 redirect)                                |
+| 0 DB queries on hit | asserted in unit tests, and confirmed live: 100 repeat requests, 0 loader calls |
+| Four-row table      | p99 12.80 → 3.26 ms; DB queries 197,658 → 17,410 per 200k requests              |
+| Enumeration scan    | 60,000 requests → 59,999 Bloom rejects → **1 DB query**                         |
+| Redis-down chaos    | 0 5xx, 0 wrong answers, p99 6.60 ms through the outage                          |
+| Hit ratio (Zipfian) | 87.98% @ 40 s warm → 93.58% @ 240 s warm — **target ≥98% not met**              |
+| Serialisation       | JSON 837 ns parse vs msgpack 1,459 ns — JSON kept                               |
+
+**Deviations and caveats:**
+
+- **The chaos test failed on its first run and found a genuine bug.** Redis restarts empty
+  (no persistence), so `bf:codes` and its readiness marker vanish — but `bloomEnabled` was
+  latched `true` at boot, and `BF.EXISTS` against a missing filter returns 0. The service
+  404-ed 23.77% of a live workload while reporting zero errors. Fixed by latching the
+  pre-check off on any Redis error and re-verifying on every reconnect; regression test
+  added. This is exactly the hazard ADR 0005 described before the code was written, and it
+  was in the code anyway.
+- **Cache hit ratio target (≥98%) not met.** Measured 93.6% and still climbing steeply
+  after four minutes of warm-up. Every first touch of a link is necessarily a miss and the
+  Zipfian tail keeps producing them; the measurement window is too short, not the cache too
+  small. The trend is recorded rather than the target rounded up.
+- **SWR showed no measurable benefit** — p99 identical to L1+L2. Only 27 of 200,003
+  requests hit a stale entry. Kept because the scenario it exists for (a hot key expiring
+  under concurrency) is not what this workload produces, but no benefit is claimed.
+- **Cold-start-under-load was not run.** It was my own addition to the brief, and the phase
+  had already absorbed a full re-measurement of Phase 1 plus a real bug hunt. Carried to
+  Phase 3.
+- **Cross-instance stampede is untested.** Singleflight is per-process; with N instances
+  the worst case is N concurrent queries. No Redis lock was built, per the brief's
+  "measure first" instruction — and the measurement has not been done.
 
 ## Phase 3 — Rate limiting + expiry
 
+- [ ] **Carried from Phase 2:** cold-start-under-load scenario (empty L1, traffic flowing)
 - [ ] Token bucket in a single atomic Lua script
 - [ ] Sliding-window-counter also implemented and benchmarked against it
 - [ ] Scopes: per-IP, per-API-key, per-user, global breaker

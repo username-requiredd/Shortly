@@ -1,13 +1,20 @@
+import type { CachedLink, CacheStats } from '@shortly/cache';
 import { isLookupCodeShape } from '@shortly/core';
 import Fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
-import type { LinkRepository } from './link-repository';
 
-export interface BuildServerOptions {
-  links: LinkRepository;
+/**
+ * The server depends on functions, not on the cache class. That keeps the hot path
+ * testable without a Redis container and makes it obvious that routing knows nothing
+ * about how a link is found.
+ */
+export interface RedirectDeps {
+  resolve: (code: string) => Promise<CachedLink | null>;
+  ping: () => Promise<void>;
+  stats: () => { cache: CacheStats; hitRatio: number; bloomActive: boolean };
 }
 
-export function buildServer({ links }: BuildServerOptions): FastifyInstance {
+export function buildServer({ resolve, ping, stats }: RedirectDeps): FastifyInstance {
   const server = Fastify({
     logger: false,
     // Per-request logging at five thousand requests a second is its own outage. Phase 7
@@ -28,7 +35,7 @@ export function buildServer({ links }: BuildServerOptions): FastifyInstance {
     const startedAt = process.hrtime.bigint();
 
     try {
-      await links.ping();
+      await ping();
       return {
         status: 'ready',
         checks: { postgres: { status: 'up', latencyMs: elapsedMs(startedAt) } },
@@ -47,16 +54,24 @@ export function buildServer({ links }: BuildServerOptions): FastifyInstance {
     }
   });
 
+  /**
+   * Cache counters, so the hit ratio in docs/BENCHMARKS.md is read from the service
+   * rather than inferred from database logs. Superseded by a real Prometheus /metrics
+   * endpoint in Phase 7; this is the smallest thing that makes the Phase 2 number
+   * measurable.
+   */
+  server.get('/internal/cache-stats', () => stats());
+
   server.get<{ Params: { code: string } }>('/:code', async (request, reply) => {
     const { code } = request.params;
 
     // In-process shape check first. A scanner walking /wp-admin, /.env and
-    // /../../etc/passwd should cost one regex each, not a database round trip each.
+    // /../../etc/passwd should cost one regex each, not a cache lookup each.
     if (!isLookupCodeShape(code)) {
       return reply.status(404).send({ error: 'not_found' });
     }
 
-    const link = await links.resolve(code);
+    const link = await resolve(code);
 
     if (link === null) {
       return reply.status(404).send({ error: 'not_found' });

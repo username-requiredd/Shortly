@@ -78,10 +78,20 @@ services:
       # directly rather than going back out through the host port publish.
       DATABASE_URL: postgresql://${POSTGRES_USER:-shortly}:${POSTGRES_PASSWORD:-shortly_local_dev}@postgres:5432/${POSTGRES_DB:-shortly}?schema=public
       REDIRECT_DB_POOL_SIZE: ${REDIRECT_DB_POOL_SIZE:-10}
+      # Every cache knob is overridable from the environment so the before/after
+      # benchmark can run the same image in four configurations without a rebuild.
+      REDIS_URL: ${REDIRECT_REDIS_URL-redis://redis:6379}
+      CACHE_L1_MAX: ${CACHE_L1_MAX:-10000}
+      CACHE_L1_TTL_MS: ${CACHE_L1_TTL_MS:-5000}
+      CACHE_L2_TTL_SECONDS: ${CACHE_L2_TTL_SECONDS:-3600}
+      CACHE_NEGATIVE_TTL_SECONDS: ${CACHE_NEGATIVE_TTL_SECONDS:-60}
+      CACHE_REFRESH_AFTER_RATIO: ${CACHE_REFRESH_AFTER_RATIO:-0.8}
     ports:
       - '${REDIRECT_PORT:-8080}:8080'
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     healthcheck:
       test:

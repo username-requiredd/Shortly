@@ -6,6 +6,7 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
+import { LinkCacheWriter } from '@shortly/cache';
 import { validateCustomAlias, validateLongUrl } from '@shortly/core';
 import { Prisma } from '@shortly/db';
 import type { Link } from '@shortly/db';
@@ -41,6 +42,7 @@ export class LinksService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly allocator: ShortCodeAllocator,
+    private readonly cache: LinkCacheWriter,
     @Inject(ENV) env: Env,
   ) {
     this.baseUrl = env.PUBLIC_BASE_URL.replace(/\/+$/, '');
@@ -151,7 +153,14 @@ export class LinksService {
     if (input.tags !== undefined) data.tags = input.tags;
     if (input.isActive !== undefined) data.isActive = input.isActive;
 
-    return this.toResponse(await this.prisma.link.update({ where: { id }, data }));
+    const updated = await this.prisma.link.update({ where: { id }, data });
+
+    // Every redirect instance is holding its own copy of this link. Deleting the shared
+    // L2 entry is not enough on its own — the pub/sub broadcast inside invalidate() is
+    // what makes the change visible fleet-wide rather than in this process only.
+    await this.cache.invalidate(updated.shortCode);
+
+    return this.toResponse(updated);
   }
 
   /**
@@ -162,14 +171,16 @@ export class LinksService {
   async remove(id: string): Promise<void> {
     await this.findOne(id);
 
-    await this.prisma.link.update({
+    const deleted = await this.prisma.link.update({
       where: { id },
       data: { deletedAt: new Date(), isActive: false },
     });
+
+    await this.cache.invalidate(deleted.shortCode);
   }
 
   private async insert(shortCode: string, longUrl: string, input: CreateLinkInput): Promise<Link> {
-    return this.prisma.link.create({
+    const link = await this.prisma.link.create({
       data: {
         shortCode,
         longUrl,
@@ -177,6 +188,14 @@ export class LinksService {
         tags: input.tags ?? [],
       },
     });
+
+    // Record the code in the Bloom filter so the redirect path can reject codes that
+    // were never issued without touching Postgres. Best-effort by design: a missed add
+    // costs one database query later, never a wrong answer, because the filter is only
+    // ever trusted for its negative.
+    await this.cache.remember(link.shortCode);
+
+    return link;
   }
 
   private toResponse(link: Link): LinkResponse {

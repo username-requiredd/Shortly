@@ -12,6 +12,7 @@
     "test": "jest --passWithNoTests"
   },
   "dependencies": {
+    "@shortly/cache": "workspace:*",
     "@shortly/core": "workspace:*",
     "fastify": "^5.2.1",
     "pg": "^8.13.1"
