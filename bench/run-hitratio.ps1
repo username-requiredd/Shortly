@@ -27,6 +27,9 @@ function Get-Stats {
 
 try {
   Write-Host 'recreating redirect with default cache settings...' -ForegroundColor Cyan
+  # A load generator is a single address; the per-IP ceiling would throttle the
+  # measurement instead of the service.
+  $env:REDIRECT_RATE_LIMIT = '100000000'
   docker compose up -d --force-recreate redirect | Out-Null
   Start-Sleep -Seconds 10
 

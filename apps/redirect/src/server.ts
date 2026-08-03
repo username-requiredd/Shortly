@@ -1,30 +1,68 @@
-import type { CachedLink, CacheStats } from '@shortly/cache';
+import type { CachedLink, CacheStats, LocalRateLimiter, RateLimitRule } from '@shortly/cache';
+import { RATE_LIMIT_POLICIES, rateLimitHeaders } from '@shortly/cache';
 import { isLookupCodeShape } from '@shortly/core';
 import Fastify from 'fastify';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { gonePage, notFoundPage, passwordPage, prefersHtml } from './pages';
+import {
+  issuePasswordToken,
+  passwordCookieName,
+  readCookie,
+  serialiseCookie,
+  verifyPasswordToken,
+} from './password-gate';
 
-/**
- * The server depends on functions, not on the cache class. That keeps the hot path
- * testable without a Redis container and makes it obvious that routing knows nothing
- * about how a link is found.
- */
+/** Password guessing is limited far more tightly than anything else on this service. */
+const PASSWORD_ATTEMPT_POLICY = { limit: 10, windowSeconds: 600 };
+
 export interface RedirectDeps {
   resolve: (code: string) => Promise<CachedLink | null>;
+  consumeClick: (linkId: string, maxClicks: number) => Promise<boolean>;
+  verifyPassword: (code: string, password: string) => Promise<boolean>;
   ping: () => Promise<void>;
   stats: () => { cache: CacheStats; hitRatio: number; bloomActive: boolean };
+  rateLimiter: LocalRateLimiter;
+  passwordSecret: string;
+  passwordTtlSeconds: number;
+  /** Overridable so tests need not issue six thousand requests to reach the ceiling. */
+  redirectPolicy?: RateLimitRule;
+  /** Injectable clock so expiry can be tested without waiting. */
+  now?: () => number;
 }
 
-export function buildServer({ resolve, ping, stats }: RedirectDeps): FastifyInstance {
+export function buildServer(deps: RedirectDeps): FastifyInstance {
+  const {
+    resolve,
+    consumeClick,
+    verifyPassword,
+    ping,
+    stats,
+    rateLimiter,
+    passwordSecret,
+    passwordTtlSeconds,
+    redirectPolicy = RATE_LIMIT_POLICIES.redirect,
+    now = () => Date.now(),
+  } = deps;
+
   const server = Fastify({
     logger: false,
-    // Per-request logging at five thousand requests a second is its own outage. Phase 7
-    // adds sampled structured logging; until then the redirect path writes nothing.
     disableRequestLogging: true,
     // Trust no forwarding headers by default. Phase 4 needs the client IP for geo
     // enrichment and will enable this only for a validated proxy chain — an unvalidated
-    // X-Forwarded-For is attacker-controlled input.
+    // X-Forwarded-For is attacker-controlled input, and here it would also be a trivial
+    // rate-limit bypass.
     trustProxy: false,
   });
+
+  // Just enough to read the interstitial's form post. @fastify/formbody would do the same
+  // thing and register a plugin the hot path does not need.
+  server.addContentTypeParser(
+    'application/x-www-form-urlencoded',
+    { parseAs: 'string' },
+    (_request, body, done) => {
+      done(null, Object.fromEntries(new URLSearchParams(body as string)));
+    },
+  );
 
   server.get('/health/live', () => ({
     status: 'alive',
@@ -54,13 +92,68 @@ export function buildServer({ resolve, ping, stats }: RedirectDeps): FastifyInst
     }
   });
 
-  /**
-   * Cache counters, so the hit ratio in docs/BENCHMARKS.md is read from the service
-   * rather than inferred from database logs. Superseded by a real Prometheus /metrics
-   * endpoint in Phase 7; this is the smallest thing that makes the Phase 2 number
-   * measurable.
-   */
   server.get('/internal/cache-stats', () => stats());
+
+  server.get<{ Params: { code: string } }>('/p/:code', async (request, reply) => {
+    const { code } = request.params;
+    if (!isLookupCodeShape(code)) {
+      return notFound(request, reply);
+    }
+
+    const link = await resolve(code);
+    if (link === null || !link.hasPassword) {
+      // Nothing to unlock. Send them to the link and let the normal path decide.
+      return reply
+        .status(302)
+        .header('location', `/${encodeURIComponent(code)}`)
+        .send();
+    }
+
+    return reply.status(200).type('text/html; charset=utf-8').send(passwordPage(code));
+  });
+
+  server.post<{ Params: { code: string }; Body: Record<string, string> }>(
+    '/p/:code',
+    async (request, reply) => {
+      const { code } = request.params;
+      if (!isLookupCodeShape(code)) {
+        return notFound(request, reply);
+      }
+
+      // Tight per-IP limit: this endpoint is the one place an attacker can guess a
+      // secret, and argon2 verification is expensive enough to be a DoS vector on its own.
+      const attempts = rateLimiter.check(`pw:${request.ip}`, PASSWORD_ATTEMPT_POLICY);
+      if (!attempts.allowed) {
+        return reply
+          .status(429)
+          .headers(rateLimitHeaders(attempts))
+          .type('text/html; charset=utf-8')
+          .send(passwordPage(code, 'Too many attempts. Please wait and try again.'));
+      }
+
+      const password = typeof request.body?.password === 'string' ? request.body.password : '';
+
+      if (password === '' || !(await verifyPassword(code, password))) {
+        return reply
+          .status(401)
+          .type('text/html; charset=utf-8')
+          .send(passwordPage(code, 'That password is not correct.'));
+      }
+
+      return reply
+        .status(302)
+        .header('location', `/${encodeURIComponent(code)}`)
+        .header(
+          'set-cookie',
+          serialiseCookie(
+            passwordCookieName(code),
+            issuePasswordToken(code, passwordSecret, passwordTtlSeconds),
+            passwordTtlSeconds,
+          ),
+        )
+        .send();
+    },
+  );
 
   server.get<{ Params: { code: string } }>('/:code', async (request, reply) => {
     const { code } = request.params;
@@ -68,27 +161,55 @@ export function buildServer({ resolve, ping, stats }: RedirectDeps): FastifyInst
     // In-process shape check first. A scanner walking /wp-admin, /.env and
     // /../../etc/passwd should cost one regex each, not a cache lookup each.
     if (!isLookupCodeShape(code)) {
-      return reply.status(404).send({ error: 'not_found' });
+      return notFound(request, reply);
+    }
+
+    // In-process, so an L1 hit still costs zero I/O. See LocalRateLimiter for why this
+    // is not the Redis limiter.
+    const limit = rateLimiter.check(request.ip, redirectPolicy);
+    if (!limit.allowed) {
+      return reply.status(429).headers(rateLimitHeaders(limit)).send({ error: 'rate_limited' });
     }
 
     const link = await resolve(code);
 
     if (link === null) {
-      return reply.status(404).send({ error: 'not_found' });
+      return notFound(request, reply);
     }
 
     if (!link.isActive) {
-      // 410, not 404. The link existed and the requester should know the difference
-      // between "never was" and "no longer is".
-      return reply.status(410).send({ error: 'gone' });
+      return gone(request, reply, 'deactivated');
+    }
+
+    // Evaluated from the cached payload, not from the cache's own TTL. A link that
+    // expires at noon stops working at noon regardless of how fresh its cache entry is.
+    if (link.expiresAt !== null && now() >= link.expiresAt) {
+      return gone(request, reply, 'expired');
+    }
+
+    if (link.hasPassword) {
+      const token = readCookie(request.headers.cookie, passwordCookieName(code));
+
+      if (token === undefined || !verifyPasswordToken(token, code, passwordSecret)) {
+        return reply
+          .status(302)
+          .header('location', `/p/${encodeURIComponent(code)}`)
+          .send();
+      }
+    }
+
+    // Only links that set a limit pay for this round trip; the rest never touch it.
+    // Checked after the password gate so failed unlock attempts cannot burn a link's
+    // remaining clicks.
+    if (link.maxClicks !== null && !(await consumeClick(link.id, link.maxClicks))) {
+      return gone(request, reply, 'click_limit');
     }
 
     // 302, never 301.
     //
     // A 301 is cached by the browser essentially forever. The user's second click never
     // reaches us, so the click is never counted and the destination can never be
-    // changed. Click data is the product; giving it away to save one round trip is the
-    // single most common mistake in this genre. See docs/adr/0004-302-not-301.md.
+    // changed. Click data is the product. See docs/adr/0004-302-not-301.md.
     return reply
       .status(302)
       .header('location', link.longUrl)
@@ -97,9 +218,27 @@ export function buildServer({ resolve, ping, stats }: RedirectDeps): FastifyInst
       .send();
   });
 
-  server.setNotFoundHandler((_request, reply) => reply.status(404).send({ error: 'not_found' }));
+  server.setNotFoundHandler((request, reply) => notFound(request, reply));
 
   return server;
+}
+
+function notFound(request: FastifyRequest, reply: FastifyReply): FastifyReply {
+  if (prefersHtml(request.headers.accept)) {
+    return reply.status(404).type('text/html; charset=utf-8').send(notFoundPage());
+  }
+  return reply.status(404).send({ error: 'not_found' });
+}
+
+function gone(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  reason: 'expired' | 'click_limit' | 'deactivated',
+): FastifyReply {
+  if (prefersHtml(request.headers.accept)) {
+    return reply.status(410).type('text/html; charset=utf-8').send(gonePage(reason));
+  }
+  return reply.status(410).send({ error: 'gone', reason });
 }
 
 function elapsedMs(startedAt: bigint): number {

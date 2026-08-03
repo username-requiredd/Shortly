@@ -9,7 +9,9 @@ import {
   Patch,
   Post,
   Query,
+  UseGuards,
 } from '@nestjs/common';
+import { CreateRateLimitGuard } from '../common/rate-limit.guard';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import type {
   CreateLinkInput,
@@ -26,6 +28,7 @@ export class LinksController {
   constructor(private readonly links: LinksService) {}
 
   @Post()
+  @UseGuards(CreateRateLimitGuard)
   async create(
     @Body(new ZodValidationPipe(createLinkSchema)) body: CreateLinkInput,
   ): Promise<LinkResponse> {

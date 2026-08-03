@@ -206,6 +206,112 @@ regression test that reproduces the empty-restart sequence.
 
 ---
 
+## Phase 3 — rate limiting and expiry
+
+### Is the limiter exact under concurrency?
+
+`bench/ratelimit-exactness.mjs`: 500 simultaneous attempts across **50 independent Redis
+connections** at a limit of 100.
+
+| Algorithm      | Allowed | Refused | Expected | Exact |
+| -------------- | ------: | ------: | -------: | ----- |
+| token-bucket   |     100 |     400 |      100 | yes   |
+| sliding-window |     100 |     400 |      100 | yes   |
+
+Exact, not approximately exact. This is what the Lua buys: a read-modify-write from the
+application has a window between reading the count and writing it back, and concurrent
+traffic is precisely when that window is hit — all fifty connections would read the same
+count and all fifty would conclude they had room.
+
+### Token bucket vs sliding window
+
+`bench/ratelimit-algorithms.mjs`:
+
+| Algorithm      | µs per decision | decisions/sec |
+| -------------- | --------------: | ------------: |
+| token-bucket   |           541.8 |         1,846 |
+| sliding-window |           878.3 |         1,139 |
+
+**The absolute numbers here are dominated by Docker Desktop's published-port proxy** —
+this script runs from the Windows host, so half a millisecond is the round trip, not the
+algorithm. The ratio is the usable figure: sliding window does two extra hash reads and
+more arithmetic, and costs ~1.6× as much.
+
+Burst across a window boundary (limit 20 per 2 s: spend the limit, wait past the boundary,
+spend again):
+
+| Algorithm      | Admitted in window 1 | Admitted just after the boundary |
+| -------------- | -------------------: | -------------------------------: |
+| token-bucket   |                   20 |                               20 |
+| sliding-window |                   20 |                                3 |
+
+Not a defect in either. The bucket refills at 10/second, so after 2.1 seconds it is
+legitimately full — a burst bounded by capacity. The sliding window still weighs the
+previous window's count. They encode different policies; see
+[ADR 0006](adr/0006-token-bucket-over-sliding-window.md).
+
+### Cold start under load
+
+Carried over from Phase 2. L2 emptied, service recreated so L1 starts empty, then the full
+offered rate applied immediately with **no warmup at all** — the scenario every other
+benchmark deliberately avoids, and the one singleflight exists for. It is also the shape
+of every deploy.
+
+`bench/run-coldstart.ps1`, 1,000 rps for 60 s:
+
+| Metric           | Cold start | Warm (4 min warm-up) |
+| ---------------- | ---------: | -------------------: |
+| p50              |    0.91 ms |              0.62 ms |
+| p99              |    27.3 ms |              5.60 ms |
+| max              |     726 ms |              38.8 ms |
+| Database queries |     12,724 |                3,855 |
+| Hit ratio        |      78.8% |                93.6% |
+| Correct answers  |   **100%** |                 100% |
+
+A cold cache costs roughly 5× the tail latency and 3× the database load, and recovers on
+its own within the run — 60,002 requests, every one answered correctly, no errors at any
+point. That is the useful result: a deploy degrades gracefully rather than failing, and
+nothing has to be pre-warmed.
+
+### Did the limiter and policy checks slow the hot path?
+
+Phase 3 put a rate-limit check, an expiry comparison and a password branch in front of
+every redirect. That is the kind of change that quietly gives back what Phase 2 earned, so
+it was measured rather than assumed — the identical `L1 + L2 + SWR` configuration, re-run
+after the change:
+
+| Configuration   |     p50 |     p95 |                 p99 |
+| --------------- | ------: | ------: | ------------------: |
+| Phase 2, before | 0.56 ms | 2.08 ms | 3.26 ms (3.15–3.59) |
+| Phase 3, after  | 0.58 ms | 2.15 ms | 3.79 ms (3.67–6.56) |
+
+**p50 moved by 0.02 ms and p99 by ~0.5 ms, inside the run-to-run spread.** That is the
+expected result: the redirect limiter is an in-process LRU lookup and the expiry checks are
+integer comparisons against fields already in the cached payload. Nothing here touches the
+network.
+
+The separate run at production TTLs reported p99 5.60 ms, which is a different
+configuration (1 h L2 TTL rather than the 10 s used for the layered comparison) and not
+comparable to the table above. Quoting it as a regression would have been the wrong read —
+which is exactly why the controlled re-run was worth four minutes.
+
+### The per-IP redirect limiter throttled the benchmark
+
+Worth recording, because it is a deployment hazard and not just a testing nuisance.
+
+The first cold-start run reported **11,999 of 60,001 requests reaching the cache**. Nothing
+was broken: the per-IP redirect limiter was doing its job, and k6 is a single address. The
+number is exactly what a 6,000-per-minute token bucket admits in sixty seconds — a full
+bucket plus one window of refill.
+
+The same arithmetic applies to any ingress, load balancer or CDN. With `trustProxy` off,
+`request.ip` is the socket peer, which behind a proxy is the proxy — so the entire fleet's
+traffic shares one counter and the limiter throttles everything at once. The limit is now
+configurable (`REDIRECT_RATE_LIMIT`) and every benchmark runner lifts it, but that is a
+workaround: the real fix is the trusted-proxy handling scheduled for Phase 4.
+
+---
+
 ## Short code codec
 
 `bench/codec.mjs`, 2,000,000 iterations after a 200,000-iteration warmup.

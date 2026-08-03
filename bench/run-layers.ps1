@@ -41,6 +41,10 @@ $configs = @(
 
 $tracked = @('REDIRECT_REDIS_URL', 'CACHE_L1_TTL_MS', 'CACHE_L2_TTL_SECONDS', 'CACHE_REFRESH_AFTER_RATIO')
 
+# A load generator is a single address, so the per-IP redirect ceiling would throttle the
+# measurement rather than the service under test.
+$env:REDIRECT_RATE_LIMIT = '100000000'
+
 function Clear-Tracked {
   foreach ($name in $script:tracked) {
     Remove-Item "env:$name" -ErrorAction SilentlyContinue

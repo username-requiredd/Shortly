@@ -1,4 +1,4 @@
-import { FakeRedis } from './fake-redis';
+﻿import { FakeRedis } from './fake-redis';
 import { NEGATIVE_MARKER, cacheKeys } from './keys';
 import { LinkCache, bloomReadyKey, type CachedLink, type LinkCacheOptions } from './link-cache';
 
@@ -6,6 +6,9 @@ const link: CachedLink = {
   id: '019fc3db-0152-7fce-9314-0685781e082c',
   longUrl: 'https://example.com/destination',
   isActive: true,
+  expiresAt: null,
+  maxClicks: null,
+  hasPassword: false,
 };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -210,7 +213,7 @@ describe('LinkCache', () => {
       const stale = { ...link, longUrl: 'https://example.com/old' };
       redis.seed(
         cacheKeys.link('JTcwrPw'),
-        JSON.stringify({ v: 2, link: stale, refreshAfter: Date.now() - 1_000 }),
+        JSON.stringify({ v: 3, link: stale, refreshAfter: Date.now() - 1_000 }),
       );
 
       const fresh = { ...link, longUrl: 'https://example.com/new' };
@@ -230,7 +233,7 @@ describe('LinkCache', () => {
     it('does not launch a second refresh while one is in flight', async () => {
       const { cache, load, redis } = build({ l1TtlMs: 1 });
 
-      const envelope = JSON.stringify({ v: 2, link, refreshAfter: Date.now() - 1_000 });
+      const envelope = JSON.stringify({ v: 3, link, refreshAfter: Date.now() - 1_000 });
       redis.seed(cacheKeys.link('JTcwrPw'), envelope);
       load.mockReturnValue(new Promise<CachedLink | null>(() => undefined)); // never settles
 
@@ -312,7 +315,7 @@ describe('LinkCache', () => {
       load.mockClear();
 
       await cache.resolve('JTcwrPw');
-      // L2 still had it, so no database query — which is the correct fleet-wide behaviour
+      // L2 still had it, so no database query â€” which is the correct fleet-wide behaviour
       // for a pub/sub invalidation that follows an L2 delete.
       expect(load).not.toHaveBeenCalled();
     });
@@ -324,7 +327,7 @@ describe('LinkCache', () => {
 
       redis.seed(
         cacheKeys.link('JTcwrPw'),
-        JSON.stringify({ v: 1, link: { id: 'x', longUrl: 'https://old/', isActive: true } }),
+        JSON.stringify({ v: 2, link: { id: 'x', longUrl: 'https://old/', isActive: true } }),
       );
 
       expect(await cache.resolve('JTcwrPw')).toEqual(link);

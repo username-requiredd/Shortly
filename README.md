@@ -4,7 +4,7 @@ A Bitly-class link shortener, built to demonstrate three things with evidence ra
 adjectives: **layered caching**, a **measured redirect hot path**, and a **schema that
 stays fast at 50M+ click rows**.
 
-> **Status: Phase 2 of 8 — caching.** The rule for this repo: if a number is not in
+> **Status: Phase 3 of 8 — rate limiting and expiry.** The rule for this repo: if a number is not in
 > [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with hardware, method, and a reproducible
 > script in [`bench/`](bench/), it does not appear here. See [`PLAN.md`](PLAN.md) for the
 > full plan and the target table.
@@ -38,6 +38,28 @@ Two other results worth pulling out:
 Not met: the ≥98% cache hit ratio target. Measured 93.6% and still climbing after four
 minutes of warm-up — the window is too short for a Zipfian tail over 100k links, and
 `docs/BENCHMARKS.md` shows the trend rather than rounding up.
+
+## Expiry and limits
+
+Links expire three independent ways — a deadline, a click limit, or a password — and all
+three are evaluated **from the cached payload**, never from the cache's own TTL. A link
+that expires at noon stops working at noon whether or not its cache entry is fresh.
+
+```bash
+curl -X POST localhost:3000/api/v1/links -H 'content-type: application/json' \
+  -d '{"longUrl":"https://example.com/x","maxClicks":3}'
+# 302 302 302 410 410 — exactly three, then Gone
+```
+
+Expired links answer **410 Gone** with a branded page, not 404: the link existed, and the
+difference matters to whoever followed it. Password-protected links bounce to an
+interstitial and issue a short-lived signed cookie scoped to that one code.
+
+Rate limiting is two different implementations for two different problems, argued in
+[ADR 0006](docs/adr/0006-token-bucket-over-sliding-window.md). Link creation uses an
+atomic Lua token bucket in Redis — **exactly 100 admitted out of 500 simultaneous attempts
+across 50 connections**. The redirect path uses an in-process limiter instead, because a
+Redis round trip on every redirect would undo most of what the caching phase bought.
 
 ## Quickstart
 

@@ -26,6 +26,12 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 
 try {
+  # Single-address load generator; lift the per-IP ceiling so this measures Redis failure
+  # rather than rate limiting.
+  $env:REDIRECT_RATE_LIMIT = '100000000'
+  docker compose up -d redirect | Out-Null
+  Start-Sleep -Seconds 5
+
   Write-Host 'starting load (Redis up)...' -ForegroundColor Cyan
   $k6 = Start-Job -ScriptBlock {
     param($root, $rate, $duration)

@@ -6,6 +6,7 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
+import { hash as argon2Hash } from '@node-rs/argon2';
 import { LinkCacheWriter } from '@shortly/cache';
 import { validateCustomAlias, validateLongUrl } from '@shortly/core';
 import { Prisma } from '@shortly/db';
@@ -34,6 +35,27 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
 }
 
+/**
+ * argon2id via the Rust binding: considerably faster than the node-gyp package and no
+ * native build step on Windows. Defaults are the library's OWASP-aligned parameters.
+ */
+async function hashPassword(password: string): Promise<string> {
+  return argon2Hash(password);
+}
+
+/**
+ * An expiry in the past would create a link that is dead on arrival — almost always a
+ * client bug (a timezone mistake, or seconds passed as milliseconds) rather than an
+ * intention, and silently accepting it produces a link that never works with no
+ * explanation.
+ */
+function assertFuture(value: Date | null): Date | null {
+  if (value !== null && value.getTime() <= Date.now()) {
+    throw new BadRequestException({ error: 'invalid_expiry', reason: 'must_be_in_the_future' });
+  }
+  return value;
+}
+
 @Injectable()
 export class LinksService {
   private readonly baseUrl: string;
@@ -52,6 +74,8 @@ export class LinksService {
   }
 
   async create(input: CreateLinkInput): Promise<LinkResponse> {
+    assertFuture(input.expiresAt ?? null);
+
     const url = validateLongUrl(input.longUrl, { blockedHosts: this.blockedHosts });
 
     if (!url.ok) {
@@ -152,6 +176,11 @@ export class LinksService {
     if (input.title !== undefined) data.title = input.title;
     if (input.tags !== undefined) data.tags = input.tags;
     if (input.isActive !== undefined) data.isActive = input.isActive;
+    if (input.expiresAt !== undefined) data.expiresAt = assertFuture(input.expiresAt);
+    if (input.maxClicks !== undefined) data.maxClicks = input.maxClicks;
+    if (input.password !== undefined) {
+      data.passwordHash = input.password === null ? null : await hashPassword(input.password);
+    }
 
     const updated = await this.prisma.link.update({ where: { id }, data });
 
@@ -186,6 +215,9 @@ export class LinksService {
         longUrl,
         title: input.title ?? null,
         tags: input.tags ?? [],
+        expiresAt: input.expiresAt ?? null,
+        maxClicks: input.maxClicks ?? null,
+        passwordHash: input.password === undefined ? null : await hashPassword(input.password),
       },
     });
 
@@ -208,6 +240,9 @@ export class LinksService {
       tags: link.tags,
       isActive: link.isActive,
       clickCount: link.clickCount,
+      expiresAt: link.expiresAt === null ? null : link.expiresAt.toISOString(),
+      maxClicks: link.maxClicks,
+      hasPassword: link.passwordHash !== null,
       createdAt: link.createdAt.toISOString(),
       updatedAt: link.updatedAt.toISOString(),
     };

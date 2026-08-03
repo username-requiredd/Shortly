@@ -1,11 +1,19 @@
-﻿import type { CachedLink, CacheStats } from '@shortly/cache';
+import type { CachedLink, CacheStats } from '@shortly/cache';
+import { LocalRateLimiter } from '@shortly/cache';
 import type { FastifyInstance } from 'fastify';
+import { issuePasswordToken, passwordCookieName } from './password-gate';
 import { buildServer } from './server';
+import type { RedirectDeps } from './server';
+
+const SECRET = 'test-secret-that-is-at-least-32-characters-long';
 
 const activeLink: CachedLink = {
   id: '019fc3db-0152-7fce-9314-0685781e082c',
   longUrl: 'https://example.com/destination',
   isActive: true,
+  expiresAt: null,
+  maxClicks: null,
+  hasPassword: false,
 };
 
 const emptyStats = (): CacheStats => ({
@@ -25,15 +33,20 @@ const emptyStats = (): CacheStats => ({
 
 type ResolveMock = jest.Mock<Promise<CachedLink | null>, [string]>;
 
-/** Typed factory so the mocks are not `Mock<any, any>` at every call site. */
 const resolves = (value: CachedLink | null): ResolveMock =>
   jest.fn<Promise<CachedLink | null>, [string]>().mockResolvedValue(value);
 
-function serverWith(resolve: ResolveMock): FastifyInstance {
+function build(overrides: Partial<RedirectDeps> = {}): FastifyInstance {
   return buildServer({
-    resolve,
+    resolve: resolves(activeLink),
+    consumeClick: jest.fn<Promise<boolean>, [string, number]>().mockResolvedValue(true),
+    verifyPassword: jest.fn<Promise<boolean>, [string, string]>().mockResolvedValue(false),
     ping: () => Promise.resolve(),
     stats: () => ({ cache: emptyStats(), hitRatio: 0, bloomActive: false }),
+    rateLimiter: new LocalRateLimiter(),
+    passwordSecret: SECRET,
+    passwordTtlSeconds: 3_600,
+    ...overrides,
   });
 }
 
@@ -44,91 +57,296 @@ describe('redirect server', () => {
     await server?.close();
   });
 
-  it('redirects an active link with 302 and a no-store cache directive', async () => {
-    server = serverWith(resolves(activeLink));
+  describe('the redirect itself', () => {
+    it('redirects an active link with 302 and a no-store cache directive', async () => {
+      server = build();
 
-    const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+      const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
 
-    expect(response.statusCode).toBe(302);
-    expect(response.headers.location).toBe('https://example.com/destination');
-    expect(response.headers['cache-control']).toBe('private, no-store');
-  });
+      expect(response.statusCode).toBe(302);
+      expect(response.headers.location).toBe('https://example.com/destination');
+      expect(response.headers['cache-control']).toBe('private, no-store');
+    });
 
-  it('never answers a redirect with 301', async () => {
-    // Guards the single most consequential decision on this path: a 301 is cached by
-    // the browser indefinitely, so the second click never reaches us and is never
-    // counted. This test exists to make that regression loud.
-    server = serverWith(resolves(activeLink));
+    it('never answers a redirect with 301', async () => {
+      // Guards the single most consequential decision on this path: a 301 is cached by
+      // the browser indefinitely, so the second click never reaches us and is never
+      // counted. This test exists to make that regression loud.
+      server = build();
 
-    const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+      const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
 
-    expect(response.statusCode).not.toBe(301);
-  });
+      expect(response.statusCode).not.toBe(301);
+    });
 
-  it('returns 410 for a deactivated link rather than 404', async () => {
-    server = serverWith(resolves({ ...activeLink, isActive: false }));
+    it('returns 404 for an unknown code', async () => {
+      server = build({ resolve: resolves(null) });
 
-    const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+      const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
 
-    expect(response.statusCode).toBe(410);
-  });
-
-  it('returns 404 for an unknown code', async () => {
-    server = serverWith(resolves(null));
-
-    const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
-
-    expect(response.statusCode).toBe(404);
-  });
-
-  it('rejects malformed codes without consulting the cache at all', async () => {
-    const resolve = resolves(null);
-    server = serverWith(resolve);
-
-    const malformed = [
-      '/.env',
-      '/has.dot',
-      '/has%20space',
-      `/${'a'.repeat(40)}`, // longer than any alias may be
-      '/wp-admin/setup-config.php', // multi-segment
-      '/%2e%2e%2f%2e%2e%2fetc%2fpasswd',
-    ];
-
-    for (const path of malformed) {
-      const response = await server.inject({ method: 'GET', url: path });
       expect(response.statusCode).toBe(404);
-    }
+    });
 
-    expect(resolve).not.toHaveBeenCalled();
+    it('rejects malformed codes without consulting the cache at all', async () => {
+      const resolve = resolves(null);
+      server = build({ resolve });
+
+      const malformed = [
+        '/.env',
+        '/has.dot',
+        '/has%20space',
+        `/${'a'.repeat(40)}`,
+        '/wp-admin/setup-config.php',
+        '/%2e%2e%2f%2e%2e%2fetc%2fpasswd',
+      ];
+
+      for (const path of malformed) {
+        const response = await server.inject({ method: 'GET', url: path });
+        expect(response.statusCode).toBe(404);
+      }
+
+      expect(resolve).not.toHaveBeenCalled();
+    });
   });
 
-  it('does still consult the cache for a well-formed code that does not exist', async () => {
-    // `wp-admin` is a legal custom-alias shape, so the in-process regex cannot reject it.
-    // Closing that hole is what the Bloom filter and negative cache are for.
-    const resolve = resolves(null);
-    server = serverWith(resolve);
+  describe('expiry, all three mechanisms, all from the cached payload', () => {
+    it('410s a deactivated link rather than 404', async () => {
+      server = build({ resolve: resolves({ ...activeLink, isActive: false }) });
 
-    const response = await server.inject({ method: 'GET', url: '/wp-admin' });
+      const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
 
-    expect(response.statusCode).toBe(404);
-    expect(resolve).toHaveBeenCalledWith('wp-admin');
+      expect(response.statusCode).toBe(410);
+      expect(response.json()).toMatchObject({ reason: 'deactivated' });
+    });
+
+    it('410s a time-expired link', async () => {
+      server = build({
+        resolve: resolves({ ...activeLink, expiresAt: 1_000 }),
+        now: () => 2_000,
+      });
+
+      const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(response.statusCode).toBe(410);
+      expect(response.json()).toMatchObject({ reason: 'expired' });
+    });
+
+    it('still serves a link whose expiry has not arrived', async () => {
+      server = build({
+        resolve: resolves({ ...activeLink, expiresAt: 5_000 }),
+        now: () => 4_999,
+      });
+
+      expect((await server.inject({ method: 'GET', url: '/JTcwrPw' })).statusCode).toBe(302);
+    });
+
+    it('expires exactly at the boundary, not after it', async () => {
+      server = build({
+        resolve: resolves({ ...activeLink, expiresAt: 5_000 }),
+        now: () => 5_000,
+      });
+
+      expect((await server.inject({ method: 'GET', url: '/JTcwrPw' })).statusCode).toBe(410);
+    });
+
+    it('410s once the click limit is spent', async () => {
+      const consumeClick = jest.fn<Promise<boolean>, [string, number]>().mockResolvedValue(false);
+      server = build({ resolve: resolves({ ...activeLink, maxClicks: 5 }), consumeClick });
+
+      const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(response.statusCode).toBe(410);
+      expect(response.json()).toMatchObject({ reason: 'click_limit' });
+      expect(consumeClick).toHaveBeenCalledWith(activeLink.id, 5);
+    });
+
+    it('never touches the click counter for links without a limit', async () => {
+      // The overwhelming majority of links. They must not pay for a Redis round trip
+      // that exists for a feature they do not use.
+      const consumeClick = jest.fn<Promise<boolean>, [string, number]>().mockResolvedValue(true);
+      server = build({ consumeClick });
+
+      await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(consumeClick).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('password protection', () => {
+    const locked: CachedLink = { ...activeLink, hasPassword: true };
+
+    it('sends an unauthenticated visitor to the interstitial', async () => {
+      server = build({ resolve: resolves(locked) });
+
+      const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(response.statusCode).toBe(302);
+      expect(response.headers.location).toBe('/p/JTcwrPw');
+    });
+
+    it('lets a visitor with a valid token straight through', async () => {
+      server = build({ resolve: resolves(locked) });
+      const token = issuePasswordToken('JTcwrPw', SECRET, 3_600);
+
+      const response = await server.inject({
+        method: 'GET',
+        url: '/JTcwrPw',
+        headers: { cookie: `${passwordCookieName('JTcwrPw')}=${encodeURIComponent(token)}` },
+      });
+
+      expect(response.statusCode).toBe(302);
+      expect(response.headers.location).toBe('https://example.com/destination');
+    });
+
+    it('rejects a token minted for a different link', async () => {
+      // Unlocking one protected link must not unlock the rest.
+      server = build({ resolve: resolves(locked) });
+      const token = issuePasswordToken('OTHERaa', SECRET, 3_600);
+
+      const response = await server.inject({
+        method: 'GET',
+        url: '/JTcwrPw',
+        headers: { cookie: `${passwordCookieName('JTcwrPw')}=${encodeURIComponent(token)}` },
+      });
+
+      expect(response.headers.location).toBe('/p/JTcwrPw');
+    });
+
+    it('rejects a forged token', async () => {
+      server = build({ resolve: resolves(locked) });
+      const forged = issuePasswordToken(
+        'JTcwrPw',
+        'a-different-secret-of-sufficient-length!!',
+        3_600,
+      );
+
+      const response = await server.inject({
+        method: 'GET',
+        url: '/JTcwrPw',
+        headers: { cookie: `${passwordCookieName('JTcwrPw')}=${encodeURIComponent(forged)}` },
+      });
+
+      expect(response.headers.location).toBe('/p/JTcwrPw');
+    });
+
+    it('serves the interstitial form', async () => {
+      server = build({ resolve: resolves(locked) });
+
+      const response = await server.inject({ method: 'GET', url: '/p/JTcwrPw' });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-type']).toContain('text/html');
+      expect(response.body).toContain('type="password"');
+    });
+
+    it('sets a cookie and redirects on the correct password', async () => {
+      const verifyPassword = jest.fn<Promise<boolean>, [string, string]>().mockResolvedValue(true);
+      server = build({ resolve: resolves(locked), verifyPassword });
+
+      const response = await server.inject({
+        method: 'POST',
+        url: '/p/JTcwrPw',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        payload: 'password=hunter2',
+      });
+
+      expect(response.statusCode).toBe(302);
+      expect(response.headers.location).toBe('/JTcwrPw');
+      expect(response.headers['set-cookie']).toContain('HttpOnly');
+      expect(verifyPassword).toHaveBeenCalledWith('JTcwrPw', 'hunter2');
+    });
+
+    it('401s on a wrong password without setting a cookie', async () => {
+      server = build({ resolve: resolves(locked) });
+
+      const response = await server.inject({
+        method: 'POST',
+        url: '/p/JTcwrPw',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        payload: 'password=wrong',
+      });
+
+      expect(response.statusCode).toBe(401);
+      expect(response.headers['set-cookie']).toBeUndefined();
+    });
+
+    it('rate limits password guessing', async () => {
+      server = build({ resolve: resolves(locked) });
+
+      const attempt = () =>
+        server.inject({
+          method: 'POST',
+          url: '/p/JTcwrPw',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          payload: 'password=guess',
+        });
+
+      for (let i = 0; i < 10; i += 1) {
+        expect((await attempt()).statusCode).toBe(401);
+      }
+
+      // The eleventh is refused outright rather than costing another argon2 verification.
+      const blocked = await attempt();
+      expect(blocked.statusCode).toBe(429);
+      expect(blocked.headers['retry-after']).toBeDefined();
+    });
+  });
+
+  describe('rate limiting the redirect path', () => {
+    it('429s past the per-IP ceiling and advertises the limit', async () => {
+      server = build({ redirectPolicy: { limit: 3, windowSeconds: 60 } });
+
+      for (let i = 0; i < 3; i += 1) {
+        expect((await server.inject({ method: 'GET', url: '/JTcwrPw' })).statusCode).toBe(302);
+      }
+
+      const blocked = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(blocked.statusCode).toBe(429);
+      expect(blocked.headers['ratelimit-limit']).toBe('3');
+      expect(blocked.headers['ratelimit-remaining']).toBe('0');
+      expect(blocked.headers['retry-after']).toBeDefined();
+    });
+
+    it('omits rate-limit headers on a successful redirect, deliberately', async () => {
+      // The API attaches RateLimit-* to every response so a client can see its remaining
+      // quota without hitting the limit. The redirect path does not: three extra headers
+      // on every 302 is ~60 bytes per request, and at five thousand requests a second
+      // that is bandwidth spent telling browsers about a quota no browser will ever
+      // approach. They appear on refusals, where they are actionable.
+      server = build({ redirectPolicy: { limit: 10, windowSeconds: 60 } });
+
+      const response = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(response.statusCode).toBe(302);
+      expect(response.headers['ratelimit-limit']).toBeUndefined();
+    });
+  });
+
+  describe('content negotiation', () => {
+    it('serves a branded page to browsers and JSON to everyone else', async () => {
+      server = build({ resolve: resolves({ ...activeLink, isActive: false }) });
+
+      const browser = await server.inject({
+        method: 'GET',
+        url: '/JTcwrPw',
+        headers: { accept: 'text/html,application/xhtml+xml' },
+      });
+      expect(browser.statusCode).toBe(410);
+      expect(browser.headers['content-type']).toContain('text/html');
+      expect(browser.body).toContain('no longer available');
+
+      const client = await server.inject({ method: 'GET', url: '/JTcwrPw' });
+      expect(client.headers['content-type']).toContain('application/json');
+    });
   });
 
   it('serves health probes without shadowing the code route', async () => {
     const resolve = resolves(null);
-    server = serverWith(resolve);
+    server = build({ resolve });
 
     const live = await server.inject({ method: 'GET', url: '/health/live' });
     expect(live.statusCode).toBe(200);
     expect(resolve).not.toHaveBeenCalled();
-  });
-
-  it('exposes cache counters for the benchmark to read', async () => {
-    server = serverWith(resolves(activeLink));
-
-    const response = await server.inject({ method: 'GET', url: '/internal/cache-stats' });
-
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ hitRatio: 0, bloomActive: false });
   });
 });

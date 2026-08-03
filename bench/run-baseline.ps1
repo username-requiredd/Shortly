@@ -27,6 +27,12 @@ try {
   $rawDir = Join-Path $PSScriptRoot 'results\raw'
   New-Item -ItemType Directory -Force -Path $rawDir | Out-Null
 
+  # A load generator is a single address, so the per-IP redirect ceiling would throttle
+  # the measurement rather than the service under test.
+  $env:REDIRECT_RATE_LIMIT = '100000000'
+  docker compose up -d redirect | Out-Null
+  Start-Sleep -Seconds 5
+
   Write-Host "warmup (discarded): 20s @ $Rate rps" -ForegroundColor DarkGray
   docker compose --profile bench run --rm -e RATE=$Rate -e DURATION=20s k6 `
     run --quiet --no-summary "/bench/$Script" | Out-Null

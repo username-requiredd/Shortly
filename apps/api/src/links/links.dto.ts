@@ -5,10 +5,6 @@ import { z } from 'zod';
  * .strict() everywhere: an unknown key in a create body is far more likely to be a
  * client sending a field we renamed than a harmless extra, and silently dropping it
  * produces a link that is subtly not what the caller asked for.
- *
- * Expiry (expiresAt, maxClicks) and password protection are deliberately absent. The
- * columns exist in the schema, but nothing enforces them until Phase 3, and accepting a
- * field the system then ignores is worse than not accepting it.
  */
 export const createLinkSchema = z
   .object({
@@ -16,6 +12,13 @@ export const createLinkSchema = z
     customAlias: z.string().min(ALIAS_MIN_LENGTH).max(ALIAS_MAX_LENGTH).optional(),
     title: z.string().max(200).optional(),
     tags: z.array(z.string().min(1).max(50)).max(20).optional(),
+
+    // The three expiry mechanisms. All are optional and independent; a link may use any
+    // combination of them.
+    expiresAt: z.coerce.date().optional(),
+    maxClicks: z.number().int().min(1).max(1_000_000_000).optional(),
+    // Sent once, hashed with argon2id, never returned. Responses expose `hasPassword`.
+    password: z.string().min(4).max(200).optional(),
   })
   .strict();
 
@@ -27,6 +30,10 @@ export const updateLinkSchema = z
     title: z.string().max(200).nullable().optional(),
     tags: z.array(z.string().min(1).max(50)).max(20).optional(),
     isActive: z.boolean().optional(),
+    // null clears the constraint; omitting the key leaves it untouched.
+    expiresAt: z.coerce.date().nullable().optional(),
+    maxClicks: z.number().int().min(1).max(1_000_000_000).nullable().optional(),
+    password: z.string().min(4).max(200).nullable().optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, { message: 'at least one field is required' });
@@ -54,6 +61,10 @@ export interface LinkResponse {
   tags: string[];
   isActive: boolean;
   clickCount: number;
+  expiresAt: string | null;
+  maxClicks: number | null;
+  /** Never the hash itself. */
+  hasPassword: boolean;
   createdAt: string;
   updatedAt: string;
 }

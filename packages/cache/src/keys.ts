@@ -16,6 +16,9 @@ export const cacheKeys = {
   /** Bloom filter of every short code that has ever been issued. */
   bloomCodes: 'bf:codes',
 
+  /** Hot click counter, consulted only by links that set a click limit. */
+  clickCounter: (linkId: string): string => `ctr:link:${linkId}`,
+
   /** Pub/sub channel carrying codes whose L1 entries must be dropped fleet-wide. */
   invalidationChannel: 'shortly:link-invalidated',
 } as const;

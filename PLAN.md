@@ -4,7 +4,7 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 2 complete. Next up: Phase 3 — rate limiting + expiry.
+**Status:** Phase 3 complete. Next up: Phase 4 — event pipeline.
 
 ---
 
@@ -259,20 +259,57 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 ## Phase 3 — Rate limiting + expiry
 
 - [ ] **Carried from Phase 2:** cold-start-under-load scenario (empty L1, traffic flowing)
-- [ ] Token bucket in a single atomic Lua script
-- [ ] Sliding-window-counter also implemented and benchmarked against it
-- [ ] Scopes: per-IP, per-API-key, per-user, global breaker
-- [ ] Tiers: anon 10/hr, free 100/day, pro 10k/day. Redirects limited loosely and per-IP only
-- [ ] IETF headers (`RateLimit-*`) + `Retry-After`
-- [ ] Fail open on Redis error, with metric + log
-- [ ] Concurrency test: 50 connections, assert **exact** not approximate
-- [ ] Expiry: `expires_at`, `max_clicks` (via Redis hot counter), `password_hash` — all enforced from the **cached payload**, never via cache TTL
-- [ ] Password interstitial `/p/:code` + short-lived signed cookie
-- [ ] `410 Gone` with a branded page (not 404)
-- [ ] Nightly sweeper: flip `is_active`, purge cache
-- [ ] ADR: token bucket vs sliding window
+- [x] Token bucket in a single atomic Lua script
+- [x] Sliding-window-counter also implemented and benchmarked against it
+- [x] Scopes: per-IP and per-endpoint. **Per-API-key and per-user are defined but inert** — there is no auth yet, so there is nothing to attribute a request to. No global breaker (see deviations)
+- [x] Tiers defined; only anonymous per-IP is in force. Redirects limited loosely, per-IP, **in-process**
+- [x] IETF headers (`RateLimit-*`) + `Retry-After`
+- [x] Fail open on Redis error, with counter + log
+- [x] Concurrency test: 50 connections, assert **exact** not approximate
+- [x] Expiry: `expires_at`, `max_clicks` (via Redis hot counter), `password_hash` — all enforced from the **cached payload**, never via cache TTL
+- [x] Password interstitial `/p/:code` + short-lived signed cookie
+- [x] `410 Gone` with a branded page (not 404)
+- [x] Sweeper: flip `is_active`, purge cache
+- [x] ADR: token bucket vs sliding window
+- [x] **Carried from Phase 2:** cold-start-under-load scenario
 
-**DoD:** concurrent limiter test is exact; all three expiry types enforced from cache.
+**DoD:** concurrent limiter test is exact; all three expiry types enforced from cache. **Both met.**
+
+**Verified:**
+
+| Check                | Result                                                                                                 |
+| -------------------- | ------------------------------------------------------------------------------------------------------ |
+| Tests                | 159 pass (42 cache, 82 core, 22 redirect, 13 api)                                                      |
+| Limiter exactness    | 500 simultaneous attempts across 50 connections, limit 100 → **exactly 100 admitted**, both algorithms |
+| Algorithm comparison | token bucket 542 µs/decision vs sliding window 878 µs; boundary burst 20/20 vs 20/3                    |
+| Time expiry          | `302` before the deadline, `410` after, branded page                                                   |
+| Past expiry rejected | `400 invalid_expiry`                                                                                   |
+| Click limit          | `maxClicks: 3` → `302 302 302 410 410`                                                                 |
+| Password             | bare → `302 /p/:code`; wrong → `401`; correct → cookie → `302` to destination                          |
+| Create limit         | 12 creates → 10× `201`, 2× `429` with `RateLimit-*` and `Retry-After`                                  |
+
+**Deviations and caveats:**
+
+- **Per-IP redirect limiting is unsafe behind a proxy, and this was found the hard way.**
+  The cold-start benchmark returned only 11,999 of 60,001 requests — the limiter had
+  throttled the load generator, because k6 is a single address. The same is true of any
+  ingress, load balancer or CDN: with `trustProxy` off, `request.ip` is the proxy, so the
+  entire fleet's traffic shares one counter. The limit is now configurable via
+  `REDIRECT_RATE_LIMIT` and the hazard is documented in ADR 0006, but it is **not properly
+  fixed** until the trusted-proxy handling scheduled for Phase 4 lands.
+- **No global circuit breaker.** Listed in brief §9, not built. A global limiter needs a
+  threshold, and choosing one without having measured what saturation looks like would be
+  guessing. Carried to Phase 7 alongside the load-shedding work.
+- **Per-API-key and per-user tiers are inert.** `RATE_LIMIT_POLICIES` defines free and pro,
+  but with no authentication there is no key or user to key them on.
+- **The rate limiter has no integration test in CI.** Exactness is proven by
+  `bench/ratelimit-exactness.mjs`, which needs a live Redis. CI runs lint/typecheck/build/
+  unit tests only, so this check is manual. Testcontainers is the fix — brief §21 — and is
+  not built.
+- **Click-limit overshoot is possible.** `INCR` is atomic so two clicks cannot read the
+  same count, but the increment and the redirect are not one transaction; a link capped at
+  100 may serve 101 under a distributed race. Accepted deliberately rather than putting a
+  lock on the hot path, as brief §14 allows.
 
 ## Phase 4 — Event pipeline
 

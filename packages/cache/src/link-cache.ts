@@ -14,10 +14,29 @@ export interface CachedLink {
   id: string;
   longUrl: string;
   isActive: boolean;
+
+  /**
+   * The three expiry mechanisms, carried in the payload so the hot path evaluates them
+   * locally with no extra I/O. Cache TTL is never the thing enforcing expiry — a link
+   * that expires at noon must stop working at noon whether or not its cache entry
+   * happens to be fresh.
+   */
+  expiresAt: number | null;
+  maxClicks: number | null;
+
+  /**
+   * Whether an interstitial is required — deliberately not the hash itself.
+   *
+   * The argon2 hash stays in Postgres. Caching it would spread credential material into
+   * a second datastore with a different backup, eviction and access-control story, to
+   * save one query on a path that only runs when somebody actually submits a password.
+   * That is a bad trade.
+   */
+  hasPassword: boolean;
 }
 
 /** Bumped whenever CachedLink changes shape, so old payloads are ignored rather than misread. */
-const ENVELOPE_VERSION = 2 as const;
+const ENVELOPE_VERSION = 3 as const;
 
 interface Envelope {
   v: typeof ENVELOPE_VERSION;
@@ -337,6 +356,35 @@ export class LinkCache {
   /** Records a newly issued code in the Bloom filter. Called on link creation. */
   async remember(code: string): Promise<void> {
     await this.writer.remember(code);
+  }
+
+  /**
+   * Counts a click against a link's click limit and reports whether it is permitted.
+   *
+   * Only called for links that actually set `maxClicks`, which is a small minority — so
+   * the overwhelming majority of redirects never pay for this Redis round trip at all.
+   *
+   * Concurrency note: INCR is atomic, so two simultaneous clicks cannot both read the
+   * same count. What is *not* guaranteed is the boundary under a distributed race — a
+   * link limited to 100 clicks may serve 101 if requests arrive in the same instant on
+   * different instances, because the increment and the redirect are not one transaction.
+   * Taking a distributed lock on the hot path to close that gap would cost every request
+   * to protect a rarely-hit edge; the overshoot is bounded and accepted. Brief §14 makes
+   * the same call.
+   */
+  async consumeClick(linkId: string, maxClicks: number): Promise<boolean> {
+    if (this.redis === null) {
+      // Fail open: an unreachable Redis must not make a valid link unusable.
+      return true;
+    }
+
+    try {
+      const count = await this.redis.incr(cacheKeys.clickCounter(linkId));
+      return count <= maxClicks;
+    } catch (error) {
+      this.noteRedisError('incr-click-counter', error);
+      return true;
+    }
   }
 
   /**

@@ -86,6 +86,14 @@ services:
       CACHE_L2_TTL_SECONDS: ${CACHE_L2_TTL_SECONDS:-3600}
       CACHE_NEGATIVE_TTL_SECONDS: ${CACHE_NEGATIVE_TTL_SECONDS:-60}
       CACHE_REFRESH_AFTER_RATIO: ${CACHE_REFRESH_AFTER_RATIO:-0.8}
+      # Local default only. The application refuses to start without this, deliberately:
+      # a secret compiled into the source would be a published secret.
+      PASSWORD_COOKIE_SECRET: ${PASSWORD_COOKIE_SECRET:-local-development-only-do-not-use-in-production-000}
+      PASSWORD_COOKIE_TTL_SECONDS: ${PASSWORD_COOKIE_TTL_SECONDS:-3600}
+      # Load generators come from a single address, so the per-IP ceiling has to be lifted
+      # for benchmarking or the limiter throttles the measurement rather than the service.
+      REDIRECT_RATE_LIMIT: ${REDIRECT_RATE_LIMIT:-6000}
+      REDIRECT_RATE_LIMIT_WINDOW_SECONDS: ${REDIRECT_RATE_LIMIT_WINDOW_SECONDS:-60}
     ports:
       - '${REDIRECT_PORT:-8080}:8080'
     depends_on:

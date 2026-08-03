@@ -1,5 +1,5 @@
 import { Logger, Module } from '@nestjs/common';
-import { LinkCacheWriter } from '@shortly/cache';
+import { LinkCacheWriter, RateLimiter } from '@shortly/cache';
 import { RedisModule } from '../redis/redis.module';
 import { RedisService } from '../redis/redis.service';
 
@@ -22,7 +22,21 @@ import { RedisService } from '../redis/redis.service';
         });
       },
     },
+    {
+      provide: RateLimiter,
+      inject: [RedisService],
+      useFactory: (redis: RedisService): RateLimiter => {
+        const logger = new Logger(RateLimiter.name);
+        return new RateLimiter({
+          redis: redis.client,
+          // Token bucket over sliding window; the comparison is in
+          // docs/adr/0006-token-bucket-over-sliding-window.md.
+          algorithm: 'token-bucket',
+          onError: (message) => logger.warn(message),
+        });
+      },
+    },
   ],
-  exports: [LinkCacheWriter],
+  exports: [LinkCacheWriter, RateLimiter],
 })
 export class CacheModule {}

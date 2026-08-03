@@ -42,14 +42,16 @@ is nothing to warm, migrate, or replicate.
 
 ## Layer 2 — Redis
 
-| Key                        | Type                   | TTL                    | Purpose                          |
-| -------------------------- | ---------------------- | ---------------------- | -------------------------------- |
-| `link:{code}`              | String (JSON envelope) | 1 h + up to 20% jitter | Resolved link payload            |
-| `link:{code}` = `__MISS__` | String                 | 60 s + jitter          | Negative cache                   |
-| `bf:codes`                 | Bloom filter           | none                   | Existence pre-check              |
-| `bf:codes:ready`           | String                 | none                   | Marks the filter fully populated |
-| `seq:link-id`              | String (counter)       | none                   | Short-code id block allocation   |
-| `shortly:link-invalidated` | Pub/sub channel        | —                      | Fleet-wide L1 invalidation       |
+| Key                        | Type                   | TTL                    | Purpose                                   |
+| -------------------------- | ---------------------- | ---------------------- | ----------------------------------------- |
+| `link:{code}`              | String (JSON envelope) | 1 h + up to 20% jitter | Resolved link payload                     |
+| `link:{code}` = `__MISS__` | String                 | 60 s + jitter          | Negative cache                            |
+| `bf:codes`                 | Bloom filter           | none                   | Existence pre-check                       |
+| `bf:codes:ready`           | String                 | none                   | Marks the filter fully populated          |
+| `seq:link-id`              | String (counter)       | none                   | Short-code id block allocation            |
+| `ctr:link:{id}`            | String (counter)       | none                   | Click count, for click-limited links only |
+| `rl:{scope}:{id}`          | Hash                   | window-derived         | Rate limiter state                        |
+| `shortly:link-invalidated` | Pub/sub channel        | —                      | Fleet-wide L1 invalidation                |
 
 Keys are built in exactly one place, `packages/cache/src/keys.ts`. A key schema that lives
 as string literals across services is how you end up with two spellings of the same key
@@ -60,6 +62,23 @@ and a cache that silently never hits.
 The **resolved payload**, not the database row — everything the redirect needs,
 pre-computed, so a cache hit does no post-processing at all: no date parsing, no column
 mapping, no policy evaluation.
+
+That includes the expiry policy: `expiresAt` (as epoch milliseconds, so the hot path
+compares two numbers rather than parsing a date), `maxClicks`, and `hasPassword`. **Cache
+TTL is never the mechanism enforcing expiry** — a link that expires at noon stops working
+at noon whether or not its cache entry happens to be fresh, because the payload carries
+the deadline and the request evaluates it.
+
+One field is deliberately absent: the argon2 password hash. Caching it would spread
+credential material into a second datastore with different backup, eviction and
+access-control properties, to save one query on a path that runs only when somebody
+actually submits a password. The payload carries `hasPassword: boolean`; verification
+reads the hash from Postgres.
+
+Click limits are the one policy that cannot be evaluated purely locally, since counting
+requires shared state. `ctr:link:{id}` is incremented only for links that actually set
+`maxClicks` — a small minority — so the overwhelming majority of redirects never pay for
+that round trip.
 
 The envelope carries a version number. When the payload shape changes, the version is
 bumped and old entries are ignored rather than misread; they simply look like misses and

@@ -1,4 +1,5 @@
-import { LinkCache, createRedis, subscribeToInvalidations } from '@shortly/cache';
+import { verify as verifyArgon2 } from '@node-rs/argon2';
+import { LinkCache, LocalRateLimiter, createRedis, subscribeToInvalidations } from '@shortly/cache';
 import { parseEnv } from './config';
 import { LinkRepository, createPool } from './link-repository';
 import { buildServer } from './server';
@@ -66,8 +67,29 @@ async function bootstrap(): Promise<void> {
 
   const server = buildServer({
     resolve: (code) => cache.resolve(code),
+    consumeClick: (linkId, maxClicks) => cache.consumeClick(linkId, maxClicks),
+    verifyPassword: async (code, password) => {
+      const hash = await links.passwordHash(code);
+      if (hash === null) {
+        return false;
+      }
+      try {
+        return await verifyArgon2(hash, password);
+      } catch (error) {
+        // A malformed stored hash must read as "wrong password", never as "correct".
+        log(`password verification failed for ${code}: ${describe(error)}`);
+        return false;
+      }
+    },
     ping: () => links.ping(),
     stats: () => ({ cache: cache.stats, hitRatio: cache.hitRatio, bloomActive: cache.bloomActive }),
+    rateLimiter: new LocalRateLimiter(),
+    redirectPolicy: {
+      limit: env.REDIRECT_RATE_LIMIT,
+      windowSeconds: env.REDIRECT_RATE_LIMIT_WINDOW_SECONDS,
+    },
+    passwordSecret: env.PASSWORD_COOKIE_SECRET,
+    passwordTtlSeconds: env.PASSWORD_COOKIE_TTL_SECONDS,
   });
 
   await server.listen({ port: env.REDIRECT_PORT, host: '0.0.0.0' });

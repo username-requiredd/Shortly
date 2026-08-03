@@ -33,6 +33,31 @@ const envSchema = z.object({
    * is worth.
    */
   CACHE_REFRESH_AFTER_RATIO: z.coerce.number().min(0.1).max(1).default(0.8),
+
+  /**
+   * Signs the cookie proving a visitor already entered a link's password.
+   *
+   * Deliberately has no default. A fallback secret compiled into an open-source repo is
+   * a published secret: anyone could forge an unlock cookie for any protected link. The
+   * local development value lives in .env.example, where it is obviously a local value.
+   */
+  PASSWORD_COOKIE_SECRET: z.string().min(32),
+  PASSWORD_COOKIE_TTL_SECONDS: z.coerce.number().int().min(60).default(3_600),
+
+  /**
+   * Per-IP redirect ceiling, configurable because the right value depends entirely on
+   * network topology.
+   *
+   * Read this before deploying behind a load balancer or CDN. With trustProxy off,
+   * `request.ip` is the socket peer — which behind an ingress is the ingress, not the
+   * visitor. Every request in the fleet then shares one counter and the limiter throttles
+   * all traffic at once. Until the trusted-proxy handling in Phase 4 lands, this must be
+   * raised to effectively unlimited in any proxied deployment.
+   *
+   * A load generator hits the same problem for the same reason: it is one address.
+   */
+  REDIRECT_RATE_LIMIT: z.coerce.number().int().min(1).default(6_000),
+  REDIRECT_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).default(60),
 });
 
 export type RedirectEnv = Readonly<z.infer<typeof envSchema>>;
