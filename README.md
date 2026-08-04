@@ -4,7 +4,7 @@ A Bitly-class link shortener, built to demonstrate three things with evidence ra
 adjectives: **layered caching**, a **measured redirect hot path**, and a **schema that
 stays fast at 50M+ click rows**.
 
-> **Status: Phase 3 of 8 — rate limiting and expiry.** The rule for this repo: if a number is not in
+> **Status: Phase 4 of 8 — the event pipeline.** The rule for this repo: if a number is not in
 > [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with hardware, method, and a reproducible
 > script in [`bench/`](bench/), it does not appear here. See [`PLAN.md`](PLAN.md) for the
 > full plan and the target table.
@@ -54,6 +54,40 @@ curl -X POST localhost:3000/api/v1/links -H 'content-type: application/json' \
 Expired links answer **410 Gone** with a branded page, not 404: the link existed, and the
 difference matters to whoever followed it. Password-protected links bounce to an
 interstitial and issue a short-lived signed cookie scoped to that one code.
+
+## The click pipeline
+
+Every redirect emits an event. It must not cost the redirect anything, and it must not be
+lost when a pod restarts — those two requirements pull in opposite directions.
+
+```
+redirect ──emit()──> ring buffer ──batched──> Redpanda ──> ingest ──> Postgres
+          synchronous,             500 / 200ms          enrich,      partitioned
+          never awaited                                 dedupe       by month
+```
+
+`emit()` is synchronous by contract: it pushes to a bounded in-memory buffer and returns.
+If the broker is slow or gone, the buffer fills and the **oldest** events are discarded —
+a link shortener that stops redirecting because its analytics are unhealthy has failed at
+the only thing it must do. On `SIGTERM` the service stops accepting, drains the buffer, and
+only then exits.
+
+| Property                         | Measured                                                 |
+| -------------------------------- | -------------------------------------------------------- |
+| Ingest throughput                | 4,555/sec (1 consumer), **6,265/sec (2)**, 5,689/sec (4) |
+| Replaying 2,000 identical events | **0 additional rows**                                    |
+| Events lost on clean shutdown    | **0** of 400 buffered                                    |
+| Malformed messages               | 0 rows written, all routed to the DLQ                    |
+
+The ≥10,000/sec target was **not met** — throughput peaks at two consumers and degrades at
+four, which points at a shared bottleneck rather than per-consumer cost.
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) has the curve and the hypothesis, along with an
+account of the first measurement that reported 88,000/sec and had to be thrown away.
+
+No raw IP address is ever stored: what is persisted is a hash whose salt rotates daily, so
+unique-visitor counting works within a day and the same person on two days is two unrelated
+hashes. The costs of that choice, and the one place raw addresses do touch disk, are in
+[`docs/privacy.md`](docs/privacy.md).
 
 Rate limiting is two different implementations for two different problems, argued in
 [ADR 0006](docs/adr/0006-token-bucket-over-sliding-window.md). Link creation uses an

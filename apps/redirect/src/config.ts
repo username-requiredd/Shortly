@@ -58,7 +58,44 @@ const envSchema = z.object({
    */
   REDIRECT_RATE_LIMIT: z.coerce.number().int().min(1).default(6_000),
   REDIRECT_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).default(60),
+
+  /**
+   * Which proxies may set X-Forwarded-For, and therefore whose word we take for the
+   * client's address.
+   *
+   * `false` (the default) means trust nobody: `request.ip` is the socket peer. That is
+   * the only safe default, because an unvalidated X-Forwarded-For is attacker-controlled
+   * — a client can name any address it likes, which both poisons the geo data and makes
+   * the per-IP rate limit trivially bypassable.
+   *
+   * Behind an ingress this MUST be set to the ingress's address or CIDR, or every request
+   * in the fleet shares one apparent client IP. Accepts `false`, `true`, a hop count, or
+   * a comma-separated list of addresses/CIDRs, per Fastify's trustProxy.
+   */
+  TRUST_PROXY: z.string().default('false'),
+
+  KAFKA_BROKERS: z.string().default('redpanda:9092'),
+  /** Events held in memory before the oldest are discarded. */
+  CLICK_BUFFER_CAPACITY: z.coerce.number().int().min(100).default(50_000),
+  CLICK_BATCH_SIZE: z.coerce.number().int().min(1).default(500),
+  CLICK_FLUSH_INTERVAL_MS: z.coerce.number().int().min(10).default(200),
+  /** Set to 'false' to run the redirect service with no event pipeline at all. */
+  CLICK_EVENTS_ENABLED: z
+    .string()
+    .default('true')
+    .transform((value) => value !== 'false'),
 });
+
+/** Fastify's trustProxy takes several shapes; the env var is always a string. */
+export function parseTrustProxy(value: string): boolean | number | string {
+  if (value === 'false') return false;
+  if (value === 'true') return true;
+
+  const hops = Number(value);
+  if (Number.isInteger(hops) && hops > 0) return hops;
+
+  return value;
+}
 
 export type RedirectEnv = Readonly<z.infer<typeof envSchema>>;
 

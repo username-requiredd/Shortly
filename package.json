@@ -26,11 +26,13 @@
     "db:generate": "pnpm --filter @shortly/db generate",
     "db:studio": "pnpm --filter @shortly/db studio",
     "seed": "pnpm --filter @shortly/db seed:links",
+    "dlq:replay": "node tools/dlq-replay.mjs",
     "bench:codec": "node bench/codec.mjs",
     "bench:serialization": "node bench/serialization.mjs",
     "bench:ratelimit": "node bench/ratelimit-exactness.mjs",
     "bench:ratelimit-algos": "node bench/ratelimit-algorithms.mjs",
-    "bench:redirect": "pwsh -File bench/run-baseline.ps1"
+    "bench:ingest": "node bench/ingest-throughput.mjs",
+    "bench:redirect": "powershell -NoProfile -File bench/run-baseline.ps1"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",
@@ -39,9 +41,12 @@
     "eslint-config-prettier": "^10.0.1",
     "globals": "^16.0.0",
     "ioredis": "^5.4.2",
+    "kafkajs": "^2.2.4",
+    "pg": "^8.13.1",
     "prettier": "^3.4.2",
     "turbo": "^2.3.3",
     "typescript": "^5.7.3",
-    "typescript-eslint": "^8.20.0"
+    "typescript-eslint": "^8.20.0",
+    "ulid": "^2.3.0"
   }
 }

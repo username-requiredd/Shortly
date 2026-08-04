@@ -312,6 +312,71 @@ workaround: the real fix is the trusted-proxy handling scheduled for Phase 4.
 
 ---
 
+## Phase 4 — the event pipeline
+
+### Ingest throughput, and a measurement that had to be thrown away
+
+The first attempt reported **88,000 events/sec**, which was nonsense. The consumers were
+running while the events were produced, so they drained as fast as the producer filled and
+the timer caught only the tail of the run. A number that flattering should always be
+suspicious.
+
+`bench/run-ingest.ps1` fixes it by separating the phases: consumers stopped, 300,000
+events produced into `clicks.raw`, then consumers started and the drain timed.
+
+| Consumer replicas | Drain seconds | Events/sec | Rows written | Lost |
+| ----------------: | ------------: | ---------: | -----------: | ---: |
+|                 1 |          65.9 |  **4,555** |      300,000 |    0 |
+|                 2 |          47.9 |  **6,265** |      300,000 |    0 |
+|                 4 |          52.7 |  **5,689** |      300,000 |    0 |
+
+**The ≥10,000 events/sec target was not met.** Peak measured is ~6,265/sec at two
+replicas, and a fourth consumer makes it _worse_ — the curve turns over between two and
+four.
+
+That shape says the bottleneck is shared, not per-consumer. The most likely candidate is
+Postgres: every replica writes to the same monthly partition, maintaining three indexes
+per row, and `(link_id, occurred_at)` is a btree keyed on a random UUID, so each insert
+dirties a random page. Four writers contending on that will not go faster than two. It is
+a hypothesis; isolating it belongs with the index work in Phase 7.
+
+Two changes made along the way, both measured:
+
+- **Chunking the insert** at `INGEST_BATCH_SIZE` (single consumer: 6,948 → 8,069/sec in
+  the flawed measurement). This was also a latent correctness bug: Postgres accepts at
+  most 65,535 bind parameters per statement, which at 19 columns is 3,449 rows. A Kafka
+  fetch can return more than that, so an unchunked batch would have failed outright — and
+  only under load.
+- **Caching user-agent parses.** `ua-parser-js` runs a long list of regexes and was the
+  most expensive step in enrichment; real traffic is dominated by a few hundred distinct
+  strings.
+
+### Correctness: the three definition-of-done conditions
+
+`bench/pipeline-integrity.mjs` and `bench/shutdown-drain.ps1`:
+
+| Check                                           | Expected | Actual | Result |
+| ----------------------------------------------- | -------: | -----: | ------ |
+| First delivery writes every event               |    2,000 |  2,000 | PASS   |
+| **Replay of an identical batch writes nothing** |        0 |      0 | PASS   |
+| Malformed messages do not become rows           |        0 |      0 | PASS   |
+| Malformed messages reach the DLQ                |        3 |      3 | PASS   |
+| **Zero loss on clean shutdown**                 |      400 |    400 | PASS   |
+
+The replay result is the one that matters most. The pipeline is at-least-once, so
+duplicates are not an edge case — they are the normal condition after any restart or
+rebalance. Replaying 2,000 identical events wrote zero additional rows.
+
+**The shutdown test failed to test anything on its first run**, and that is worth
+recording. It reported PASS with `buffered at SIGTERM: 0` — the events had already gone
+out on the normal 200 ms flush interval, so the drain path was never exercised. The
+`CLICK_*` overrides were not declared in the compose service, so they were silently
+ignored. With them wired through, the run holds all 400 events in the ring buffer, the log
+shows `drained 400 buffered click event(s)`, and all 400 land in Postgres. A test that
+passes without executing the code it names is worse than no test.
+
+---
+
 ## Short code codec
 
 `bench/codec.mjs`, 2,000,000 iterations after a 200,000-iteration warmup.

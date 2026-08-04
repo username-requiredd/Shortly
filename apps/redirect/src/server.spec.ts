@@ -41,6 +41,7 @@ function build(overrides: Partial<RedirectDeps> = {}): FastifyInstance {
     resolve: resolves(activeLink),
     consumeClick: jest.fn<Promise<boolean>, [string, number]>().mockResolvedValue(true),
     verifyPassword: jest.fn<Promise<boolean>, [string, string]>().mockResolvedValue(false),
+    emitClick: jest.fn(),
     ping: () => Promise.resolve(),
     stats: () => ({ cache: emptyStats(), hitRatio: 0, bloomActive: false }),
     rateLimiter: new LocalRateLimiter(),
@@ -106,6 +107,62 @@ describe('redirect server', () => {
       }
 
       expect(resolve).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('click events', () => {
+    it('emits exactly one event per successful redirect, with the request context', async () => {
+      const emitClick = jest.fn();
+      server = build({ emitClick });
+
+      await server.inject({
+        method: 'GET',
+        url: '/JTcwrPw',
+        headers: {
+          'user-agent': 'Mozilla/5.0 (Macintosh)',
+          referer: 'https://news.example.com/story',
+          'accept-language': 'en-GB,en;q=0.9',
+        },
+      });
+
+      expect(emitClick).toHaveBeenCalledTimes(1);
+      expect(emitClick).toHaveBeenCalledWith(
+        expect.objectContaining({
+          linkId: activeLink.id,
+          shortCode: 'JTcwrPw',
+          userAgent: 'Mozilla/5.0 (Macintosh)',
+          referrer: 'https://news.example.com/story',
+          acceptLanguage: 'en-GB,en;q=0.9',
+        }),
+      );
+    });
+
+    it.each([
+      ['a 404', null, {}],
+      ['a deactivated link', { ...activeLink, isActive: false }, {}],
+      ['an expired link', { ...activeLink, expiresAt: 1_000 }, { now: () => 2_000 }],
+    ])('emits nothing for %s', async (_label, link, extra) => {
+      // A click that did not result in a redirect is not a click. Counting them would
+      // inflate every number in the analytics.
+      const emitClick = jest.fn();
+      server = build({ emitClick, resolve: resolves(link), ...extra });
+
+      await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(emitClick).not.toHaveBeenCalled();
+    });
+
+    it('emits nothing when the click limit refuses the request', async () => {
+      const emitClick = jest.fn();
+      server = build({
+        emitClick,
+        resolve: resolves({ ...activeLink, maxClicks: 1 }),
+        consumeClick: jest.fn<Promise<boolean>, [string, number]>().mockResolvedValue(false),
+      });
+
+      await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(emitClick).not.toHaveBeenCalled();
     });
   });
 

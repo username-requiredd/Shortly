@@ -65,6 +65,82 @@ services:
       retries: 20
       start_period: 5s
 
+  # Kafka-compatible, but C++ with no JVM heap — which on a 7.6 GB Docker VM shared with
+  # Postgres, Redis and four Node services is the deciding factor. See
+  # docs/adr/0007-kafka-over-rabbitmq.md.
+  redpanda:
+    image: redpandadata/redpanda:v24.2.18
+    container_name: shortly-redpanda
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      # Two advertised listeners: services on this network reach it as redpanda:9092,
+      # tooling on the host reaches localhost:19092. A single listener cannot satisfy
+      # both, and getting this wrong produces a client that connects then hangs.
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --rpc-addr=0.0.0.0:33145
+      - --advertise-rpc-addr=redpanda:33145
+      - --mode=dev-container
+    ports:
+      - '${REDPANDA_PORT:-19092}:19092'
+    volumes:
+      - redpandadata:/var/lib/redpanda/data
+    healthcheck:
+      test: ['CMD-SHELL', 'rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+  redpanda-console:
+    image: redpandadata/console:v2.7.2
+    container_name: shortly-redpanda-console
+    restart: unless-stopped
+    profiles: ['tools']
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - '${REDPANDA_CONSOLE_PORT:-8090}:8080'
+    depends_on:
+      redpanda:
+        condition: service_healthy
+
+  ingest:
+    build:
+      context: .
+      dockerfile: apps/ingest/Dockerfile
+    # Deliberately no container_name: it would prevent `--scale ingest=N`, and scaling
+    # this service across the consumer group is the whole point of 12 partitions.
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-shortly}:${POSTGRES_PASSWORD:-shortly_local_dev}@postgres:5432/${POSTGRES_DB:-shortly}?schema=public
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      INGEST_BATCH_SIZE: ${INGEST_BATCH_SIZE:-500}
+      # Salt for the daily IP hash. Local default only; see docs/privacy.md.
+      IP_HASH_SECRET: ${IP_HASH_SECRET:-local-development-only-do-not-use-in-production-001}
+      GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/repo/apps/ingest/data/GeoIP2-City-Test.mmdb}
+    ports:
+      # Health and pipeline counters. Benchmarks read the counters from the service
+      # itself rather than inferring throughput from the database. Host port left to
+      # Docker so replicas do not collide when scaling.
+      - '8081'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
   redirect:
     build:
       context: .
@@ -94,6 +170,14 @@ services:
       # for benchmarking or the limiter throttles the measurement rather than the service.
       REDIRECT_RATE_LIMIT: ${REDIRECT_RATE_LIMIT:-6000}
       REDIRECT_RATE_LIMIT_WINDOW_SECONDS: ${REDIRECT_RATE_LIMIT_WINDOW_SECONDS:-60}
+      # Click event pipeline. Overridable so bench/shutdown-drain.ps1 can hold events in
+      # the buffer long enough that SIGTERM actually exercises the drain path.
+      KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
+      CLICK_EVENTS_ENABLED: ${CLICK_EVENTS_ENABLED:-true}
+      CLICK_BUFFER_CAPACITY: ${CLICK_BUFFER_CAPACITY:-50000}
+      CLICK_BATCH_SIZE: ${CLICK_BATCH_SIZE:-500}
+      CLICK_FLUSH_INTERVAL_MS: ${CLICK_FLUSH_INTERVAL_MS:-200}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
     ports:
       - '${REDIRECT_PORT:-8080}:8080'
     depends_on:
@@ -153,3 +237,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  redpandadata:

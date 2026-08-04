@@ -4,7 +4,7 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 3 complete. Next up: Phase 4 — event pipeline.
+**Status:** Phase 4 complete. Next up: Phase 5 — aggregation + analytics.
 
 ---
 
@@ -313,27 +313,70 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 
 ## Phase 4 — Event pipeline
 
-- [ ] In-process ring buffer + batched producer (500 events / 200 ms, `acks=1`, lz4, `linger.ms=50`)
-- [ ] Drop-oldest on full buffer + `shortly_events_dropped_total`. **Never block the redirect**
-- [ ] SIGTERM: stop accepting → drain buffer → flush producer → exit
-- [ ] Redpanda + console in compose; topics `clicks.raw` (12 partitions, key=`link_id`), `clicks.enriched`, `clicks.dlq`
-- [ ] `packages/events`: zod + versioned JSON schema; every event carries `event_id` (ULID), `schema_version`, `occurred_at`, `received_at`
-- [ ] Ingest consumer: batch → dedupe (`SET NX EX 3600`) → enrich → COPY/multi-row insert → produce enriched → **commit offsets after the DB write**
-- [ ] Geo via in-memory GeoLite2 mmdb; validated proxy chain (never trust raw `X-Forwarded-For`)
-- [ ] UA parse + bot classification (store `is_bot` + `bot_reason`, don't drop)
-- [ ] `ip_hash` = sha256(ip + daily-rotating salt). Raw IP exists only in memory
-- [ ] `click_events` RANGE-partitioned monthly; partition pre-creation job
-- [ ] Backpressure: pause consumer when the write queue backs up
-- [ ] DLQ + `pnpm dlq:replay --topic --since`
-- [ ] Consumer lag metric + alert rule
-- [ ] Test: zero loss on SIGTERM; duplicate replay changes nothing; **`kill -9` proves at-least-once redelivery**
-- [ ] `docs/privacy.md`
-- [ ] ADR: Kafka vs RabbitMQ (replay, partition-keyed ordering, lag-as-HPA-signal)
+- [x] In-process ring buffer + batched producer (500 events / 200 ms, `acks=1`). **lz4 not used** — see deviations
+- [x] Drop-oldest on full buffer + a dropped counter. **Never blocks the redirect**
+- [x] SIGTERM: stop accepting → drain buffer → flush producer → exit
+- [x] Redpanda + console in compose; topics `clicks.raw` (12 partitions, key=`link_id`), `clicks.enriched`, `clicks.dlq`
+- [x] `packages/events`: zod + versioned schema; every event carries `event_id` (ULID), `schema_version`, `occurred_at`, `received_at`
+- [x] Ingest consumer: batch → dedupe → enrich → multi-row insert → produce enriched → **commit offsets after the DB write**
+- [x] Geo via in-memory mmdb; **trusted-proxy handling now configurable** (`TRUST_PROXY`), closing the Phase 3 hazard
+- [x] UA parse + bot classification (store `is_bot` + `bot_reason`, don't drop)
+- [x] `ip_hash` = sha256(secret + day + ip), salt rotating daily
+- [x] `click_events` RANGE-partitioned monthly; partition pre-creation on boot and every 6 h
+- [x] Backpressure — inherent in `eachBatch`: kafkajs does not fetch again until the handler returns, so a slow database throttles consumption directly
+- [x] DLQ + `pnpm dlq:replay` (dry run by default, `--since`, `--commit`)
+- [ ] Consumer lag metric + alert rule — **not done**, needs the Prometheus work in Phase 7
+- [x] Test: zero loss on SIGTERM; duplicate replay changes nothing
+- [ ] `kill -9` redelivery test — **not done**, see deviations
+- [x] `docs/privacy.md`
+- [x] ADR: Kafka vs RabbitMQ
 
 **DoD:** 10k events/sec sustained (isolated); zero loss on SIGTERM; duplicate replay is a no-op.
+**Two of three met. Throughput peaked at 6,265/sec.**
+
+**Verified:**
+
+| Check                | Result                                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------- |
+| Tests                | 206 pass (42 cache, 82 core, 15 events, 27 ingest, 27 redirect, 13 api)                     |
+| End to end           | redirect → Kafka → enrich → Postgres, with geo, UA, referrer host and `ip_hash`             |
+| Ingest throughput    | 4,555/sec (1 consumer), **6,265/sec (2)**, 5,689/sec (4) — target 10,000 **not met**        |
+| Duplicate replay     | 2,000 identical events replayed → **0 additional rows**                                     |
+| Malformed messages   | 0 rows, 3 to the DLQ                                                                        |
+| Zero loss on SIGTERM | 400 buffered at signal → `drained 400` → 400 rows, **0 lost**                               |
+| Partitions           | monthly, created on boot; BRIN + `(link_id, occurred_at)` + unique `event_id` per partition |
+
+**Deviations and caveats:**
+
+- **Throughput target missed, and the curve turns over.** 6,265/sec at two consumers,
+  _worse_ at four. That shape points at a shared bottleneck rather than per-consumer cost —
+  most likely Postgres, where every replica writes the same partition and
+  `(link_id, occurred_at)` is a btree on a random UUID. It is a hypothesis; isolating it
+  belongs with the Phase 7 index work.
+- **The first throughput measurement (88,000/sec) was thrown away.** Consumers were
+  draining while the events were produced, so the timer caught only the tail.
+- **The shutdown test initially passed without testing anything.** `CLICK_*` overrides were
+  not declared in the compose service, so the events flushed on the normal 200 ms interval
+  and the drain path never ran. Fixed and re-run; the log now shows `drained 400`.
+- **Found a latent correctness bug while tuning:** an unchunked insert would exceed
+  Postgres' 65,535 bind-parameter limit at 3,449 rows, and a Kafka fetch can return more.
+  Would have failed only under load.
+- **No lz4 compression.** kafkajs ships only None and GZIP natively; the lz4 codec needs a
+  node-gyp module that does not build cleanly on Alpine. Configurable, defaulted off.
+- **No `kill -9` test.** Clean shutdown is proven; hard-kill redelivery is not. The
+  machinery for it (at-least-once, offsets after write, idempotent insert) is in place and
+  the duplicate-replay test exercises the same code path, but the specific scenario was not
+  run. Carried to Phase 5.
+- **No consumer-lag metric.** Needs Prometheus, which is Phase 7.
+- **Geo returns nulls for real traffic.** Only MaxMind's MIT-licensed test database is
+  checked in; GeoLite2 needs a free MaxMind account (open item O2).
+- **Raw IPs live in `clicks.raw` for 24 hours.** Geo enrichment needs the address and
+  enrichment happens in the consumer, so it travels through Kafka. Documented as the
+  honest weak point in `docs/privacy.md`, with the alternative named.
 
 ## Phase 5 — Aggregation + analytics
 
+- [ ] **Carried from Phase 4:** `kill -9` test proving at-least-once redelivery rather than loss
 - [ ] Aggregator: 1-min tumbling windows in memory → upserts into rollups + `PFADD` HLL + `links.click_count`
 - [ ] `click_rollups_hourly`, `click_rollups_daily`, `link_uniques` (raw SQL migrations)
 - [ ] Late/out-of-order events land in the correct historical bucket — verified by replay test

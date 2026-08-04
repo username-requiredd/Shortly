@@ -13,10 +13,12 @@ WORKDIR /repo
 # Manifests first so the dependency layer caches independently of source changes.
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc ./
 COPY apps/api/package.json apps/api/
+COPY apps/ingest/package.json apps/ingest/
 COPY apps/redirect/package.json apps/redirect/
 COPY packages/cache/package.json packages/cache/
 COPY packages/core/package.json packages/core/
 COPY packages/db/package.json packages/db/
+COPY packages/events/package.json packages/events/
 # @shortly/db's postinstall runs `prisma generate`, which needs the schema present.
 COPY packages/db/prisma packages/db/prisma
 
@@ -25,10 +27,12 @@ RUN pnpm install --frozen-lockfile
 COPY tsconfig.base.json ./
 COPY packages/cache packages/cache
 COPY packages/core packages/core
+COPY packages/events packages/events
 COPY apps/redirect apps/redirect
 
 RUN pnpm --filter @shortly/core build \
   && pnpm --filter @shortly/cache build \
+  && pnpm --filter @shortly/events build \
   && pnpm --filter @shortly/redirect build
 
 ENV NODE_ENV=production

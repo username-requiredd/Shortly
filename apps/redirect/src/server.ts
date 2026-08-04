@@ -15,13 +15,31 @@ import {
 /** Password guessing is limited far more tightly than anything else on this service. */
 const PASSWORD_ATTEMPT_POLICY = { limit: 10, windowSeconds: 600 };
 
+/** Everything the pipeline needs from the request, captured at redirect time. */
+export interface ClickContext {
+  linkId: string;
+  shortCode: string;
+  ip: string | null;
+  userAgent: string | null;
+  referrer: string | null;
+  acceptLanguage: string | null;
+}
+
 export interface RedirectDeps {
   resolve: (code: string) => Promise<CachedLink | null>;
   consumeClick: (linkId: string, maxClicks: number) => Promise<boolean>;
   verifyPassword: (code: string, password: string) => Promise<boolean>;
   ping: () => Promise<void>;
   stats: () => { cache: CacheStats; hitRatio: number; bloomActive: boolean };
+  /**
+   * Fire-and-forget. Must be synchronous: nothing about the analytics pipeline is
+   * allowed to appear in a redirect's latency, so this pushes to an in-memory buffer
+   * and returns.
+   */
+  emitClick: (input: ClickContext) => void;
   rateLimiter: LocalRateLimiter;
+  /** See config.parseTrustProxy. Defaults to trusting nothing. */
+  trustProxy?: boolean | number | string;
   passwordSecret: string;
   passwordTtlSeconds: number;
   /** Overridable so tests need not issue six thousand requests to reach the ceiling. */
@@ -37,7 +55,9 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
     verifyPassword,
     ping,
     stats,
+    emitClick,
     rateLimiter,
+    trustProxy = false,
     passwordSecret,
     passwordTtlSeconds,
     redirectPolicy = RATE_LIMIT_POLICIES.redirect,
@@ -47,11 +67,11 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
   const server = Fastify({
     logger: false,
     disableRequestLogging: true,
-    // Trust no forwarding headers by default. Phase 4 needs the client IP for geo
-    // enrichment and will enable this only for a validated proxy chain — an unvalidated
-    // X-Forwarded-For is attacker-controlled input, and here it would also be a trivial
-    // rate-limit bypass.
-    trustProxy: false,
+    // Configured, not hard-coded, and defaulting to trusting nothing. An unvalidated
+    // X-Forwarded-For is attacker-controlled: a client can claim any address, which both
+    // poisons geo data and makes the per-IP rate limit trivially bypassable. Behind an
+    // ingress this must name the ingress explicitly. See config.parseTrustProxy.
+    trustProxy,
   });
 
   // Just enough to read the interstitial's form post. @fastify/formbody would do the same
@@ -204,6 +224,18 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
     if (link.maxClicks !== null && !(await consumeClick(link.id, link.maxClicks))) {
       return gone(request, reply, 'click_limit');
     }
+
+    // Fire and forget, synchronously, immediately before the response. No await, so a
+    // slow or unreachable broker cannot appear in this request's latency — the event
+    // goes into an in-memory ring buffer and a separate flusher deals with Kafka.
+    emitClick({
+      linkId: link.id,
+      shortCode: code,
+      ip: request.ip,
+      userAgent: request.headers['user-agent'] ?? null,
+      referrer: request.headers.referer ?? null,
+      acceptLanguage: request.headers['accept-language'] ?? null,
+    });
 
     // 302, never 301.
     //

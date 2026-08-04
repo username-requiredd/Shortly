@@ -7,10 +7,12 @@ WORKDIR /repo
 
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc ./
 COPY apps/api/package.json apps/api/
+COPY apps/ingest/package.json apps/ingest/
 COPY apps/redirect/package.json apps/redirect/
 COPY packages/cache/package.json packages/cache/
 COPY packages/core/package.json packages/core/
 COPY packages/db/package.json packages/db/
+COPY packages/events/package.json packages/events/
 COPY packages/db/prisma packages/db/prisma
 
 RUN pnpm install --frozen-lockfile

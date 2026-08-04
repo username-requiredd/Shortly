@@ -18,6 +18,7 @@ Use [`0000-template.md`](0000-template.md) as the starting point.
 | [0004](0004-302-not-301.md)                      | 302 with `no-store`, not 301                     | accepted | 1     |
 | [0005](0005-fail-open-cache-policy.md)           | The cache fails open, with one exception         | accepted | 2     |
 | [0006](0006-token-bucket-over-sliding-window.md) | Token bucket, and an in-process redirect limiter | accepted | 3     |
+| [0007](0007-kafka-over-rabbitmq.md)              | Kafka (via Redpanda) rather than RabbitMQ        | accepted | 4     |
 
 ## Planned
 
@@ -25,6 +26,5 @@ These are committed to in `PLAN.md` and will be written in the phase that produc
 
 | #    | Title                            | Phase |
 | ---- | -------------------------------- | ----- |
-| 0007 | Kafka (Redpanda) over RabbitMQ   | 4     |
 | 0008 | Postgres rollups over ClickHouse | 5     |
 | 0009 | Auth rolled on argon2 + jose     | —     |

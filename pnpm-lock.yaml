@@ -25,6 +25,12 @@ importers:
       ioredis:
         specifier: ^5.4.2
         version: 5.11.1
+      kafkajs:
+        specifier: ^2.2.4
+        version: 2.2.4
+      pg:
+        specifier: ^8.13.1
+        version: 8.22.0
       prettier:
         specifier: ^3.4.2
         version: 3.9.6
@@ -37,6 +43,9 @@ importers:
       typescript-eslint:
         specifier: ^8.20.0
         version: 8.65.0(eslint@9.39.5(jiti@2.7.0))(typescript@5.9.3)
+      ulid:
+        specifier: ^2.3.0
+        version: 2.4.0
 
   apps/api:
     dependencies:
@@ -114,6 +123,58 @@ importers:
         specifier: ^5.7.3
         version: 5.9.3
 
+  apps/ingest:
+    dependencies:
+      '@shortly/events':
+        specifier: workspace:*
+        version: link:../../packages/events
+      ioredis:
+        specifier: ^5.4.2
+        version: 5.11.1
+      kafkajs:
+        specifier: ^2.2.4
+        version: 2.2.4
+      maxmind:
+        specifier: ^4.3.24
+        version: 4.3.29
+      pg:
+        specifier: ^8.13.1
+        version: 8.22.0
+      ua-parser-js:
+        specifier: ^1.0.39
+        version: 1.0.41
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
+    devDependencies:
+      '@types/jest':
+        specifier: ^30.0.0
+        version: 30.0.0
+      '@types/node':
+        specifier: ^22.10.7
+        version: 22.20.1
+      '@types/pg':
+        specifier: ^8.11.10
+        version: 8.20.3
+      '@types/ua-parser-js':
+        specifier: ^0.7.39
+        version: 0.7.39
+      dotenv-cli:
+        specifier: ^8.0.0
+        version: 8.0.0
+      jest:
+        specifier: ^30.0.0
+        version: 30.4.2(@types/node@22.20.1)(ts-node@10.9.2(@types/node@22.20.1)(typescript@5.9.3))
+      ts-jest:
+        specifier: ^29.2.5
+        version: 29.4.12(@babel/core@7.29.7)(@jest/transform@30.4.1)(@jest/types@30.4.1)(babel-jest@30.4.1(@babel/core@7.29.7))(jest-util@30.4.1)(jest@30.4.2(@types/node@22.20.1))(typescript@5.9.3)
+      tsx:
+        specifier: ^4.19.2
+        version: 4.23.4
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
   apps/redirect:
     dependencies:
       '@node-rs/argon2':
@@ -125,9 +186,15 @@ importers:
       '@shortly/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@shortly/events':
+        specifier: workspace:*
+        version: link:../../packages/events
       fastify:
         specifier: ^5.2.1
         version: 5.10.0
+      kafkajs:
+        specifier: ^2.2.4
+        version: 2.2.4
       pg:
         specifier: ^8.13.1
         version: 8.22.0
@@ -236,6 +303,37 @@ importers:
       tsx:
         specifier: ^4.19.2
         version: 4.23.4
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  packages/events:
+    dependencies:
+      kafkajs:
+        specifier: ^2.2.4
+        version: 2.2.4
+      ulid:
+        specifier: ^2.3.0
+        version: 2.4.0
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
+    devDependencies:
+      '@types/jest':
+        specifier: ^30.0.0
+        version: 30.0.0
+      '@types/node':
+        specifier: ^22.10.7
+        version: 22.20.1
+      fast-check:
+        specifier: ^3.23.2
+        version: 3.23.2
+      jest:
+        specifier: ^30.0.0
+        version: 30.4.2(@types/node@22.20.1)(ts-node@10.9.2(@types/node@22.20.1)(typescript@5.9.3))
+      ts-jest:
+        specifier: ^29.2.5
+        version: 29.4.12(@babel/core@7.29.7)(@jest/transform@30.4.1)(@jest/types@30.4.1)(babel-jest@30.4.1(@babel/core@7.29.7))(jest-util@30.4.1)(jest@30.4.2(@types/node@22.20.1))(typescript@5.9.3)
       typescript:
         specifier: ^5.7.3
         version: 5.9.3
@@ -1935,6 +2033,12 @@ packages:
     resolution:
       {
         integrity: sha512-9aEbYZ3TbYMznPdcdr3SmIrLXwC/AKZXQeCf9Pgao5CKb8CyHuEX5jzWPTkvregvhRJHcpRO6BFoGW9ycaOkYw==,
+      }
+
+  '@types/ua-parser-js@0.7.39':
+    resolution:
+      {
+        integrity: sha512-P/oDfpofrdtF5xw433SPALpdSchtJmY7nsJItf8h3KXqOslkbySh8zq4dSWXH2oTjRvJ5PczVEoCZPow6GicLg==,
       }
 
   '@types/yargs-parser@21.0.3':
@@ -4032,6 +4136,13 @@ packages:
         integrity: sha512-zwOTdL3rFQ/lRdBnntKVOX6k5cKJwEc1HdilT71BWEu7J41gXIB2MRp+vxduPSwZJPWBxEzv4yH1wYLJGUHX4Q==,
       }
 
+  kafkajs@2.2.4:
+    resolution:
+      {
+        integrity: sha512-j/YeapB1vfPT2iOIUn/vxdyKEuhuY2PxMBvf5JWux6iSaukAccrMtXEY/Lb7OvavDhOWME589bpLrEdnVHjfjA==,
+      }
+    engines: { node: '>=14.0.0' }
+
   keyv@4.5.4:
     resolution:
       {
@@ -4161,6 +4272,13 @@ packages:
         integrity: sha512-JmqCvUhmt43madlpFzG4BQzG2Z3m6tvQDNKdClZnO3VbIudJYmxsT0FNJMeiB2+JTSlTQTSbU8QdesVmwJcmLg==,
       }
 
+  maxmind@4.3.29:
+    resolution:
+      {
+        integrity: sha512-Vxx0rh7omBekjZnsDxpw35SrGGM3Uy7NoIKWzZlvh3UcjihGaySR8n+YSQ8YBseCvhEn+yehA98rZkTDW+uhPw==,
+      }
+    engines: { node: '>=12', npm: '>=6' }
+
   memfs@3.5.3:
     resolution:
       {
@@ -4220,6 +4338,13 @@ packages:
         integrity: sha512-tEBHqDnIoM/1rXME1zgka9g6Q2lcoCkxHLuc7ODJ5BxbP5d4c2Z5cGgtXAku59200Cx7diuHTOYfSBD8n6mm8A==,
       }
     engines: { node: '>=16 || 14 >=14.17' }
+
+  mmdb-lib@2.2.1:
+    resolution:
+      {
+        integrity: sha512-DXO4L9W+08T+A7h5+xdT32l7IMot8z7WOH+7C1Maol571PnktQ8un7Ni4CyPFp4H+vht/FDA5/tpjRvWMFQDMw==,
+      }
+    engines: { node: '>=10', npm: '>=6' }
 
   ms@2.1.3:
     resolution:
@@ -5177,6 +5302,13 @@ packages:
       }
     engines: { node: '>=20' }
 
+  tiny-lru@11.3.4:
+    resolution:
+      {
+        integrity: sha512-UxWEfRKpFCabAf6fkTNdlfSw/RDUJ/4C6i1aLZaDnGF82PERHyYhz5CMCVYXtLt34LbqgfpJ2bjmgGKgxuF/6A==,
+      }
+    engines: { node: '>=12' }
+
   tinyexec@1.3.0:
     resolution:
       {
@@ -5362,6 +5494,13 @@ packages:
     engines: { node: '>=14.17' }
     hasBin: true
 
+  ua-parser-js@1.0.41:
+    resolution:
+      {
+        integrity: sha512-LbBDqdIC5s8iROCUjMbW1f5dJQTEFB1+KO9ogbvlb3nm9n4YHa5p4KTvFPWvh2Hs8gZMBuiB1/8+pdfe/tDPug==,
+      }
+    hasBin: true
+
   uglify-js@3.19.3:
     resolution:
       {
@@ -5383,6 +5522,13 @@ packages:
         integrity: sha512-rvKSBiC5zqCCiDZ9kAOszZcDvdAHwwIKJG33Ykj43OKcWsnmcBRL09YTU4nOeHZ8Y2a7l1MgTd08SBe9A8Qj6A==,
       }
     engines: { node: '>=18' }
+
+  ulid@2.4.0:
+    resolution:
+      {
+        integrity: sha512-fIRiVTJNcSRmXKPZtGzFQv9WRrZ3M9eoptl/teFJvjOzmpU+/K/JH6HZ8deBfb5vMEpicJcLn7JmvdknlMq7Zg==,
+      }
+    hasBin: true
 
   undici-types@6.21.0:
     resolution:
@@ -6736,6 +6882,8 @@ snapshots:
       pg-types: 2.2.0
 
   '@types/stack-utils@2.0.3': {}
+
+  '@types/ua-parser-js@0.7.39': {}
 
   '@types/yargs-parser@21.0.3': {}
 
@@ -8181,6 +8329,8 @@ snapshots:
     optionalDependencies:
       graceful-fs: 4.2.11
 
+  kafkajs@2.2.4: {}
+
   keyv@4.5.4:
     dependencies:
       json-buffer: 3.0.1
@@ -8245,6 +8395,11 @@ snapshots:
     dependencies:
       tmpl: 1.0.5
 
+  maxmind@4.3.29:
+    dependencies:
+      mmdb-lib: 2.2.1
+      tiny-lru: 11.3.4
+
   memfs@3.5.3:
     dependencies:
       fs-monkey: 1.1.0
@@ -8270,6 +8425,8 @@ snapshots:
   minimist@1.2.8: {}
 
   minipass@7.1.3: {}
+
+  mmdb-lib@2.2.1: {}
 
   ms@2.1.3: {}
 
@@ -8727,6 +8884,8 @@ snapshots:
     dependencies:
       real-require: 1.0.0
 
+  tiny-lru@11.3.4: {}
+
   tinyexec@1.3.0: {}
 
   tinyglobby@0.2.17:
@@ -8847,6 +9006,8 @@ snapshots:
 
   typescript@5.9.3: {}
 
+  ua-parser-js@1.0.41: {}
+
   uglify-js@3.19.3:
     optional: true
 
@@ -8855,6 +9016,8 @@ snapshots:
       '@lukeed/csprng': 1.1.0
 
   uint8array-extras@1.5.0: {}
+
+  ulid@2.4.0: {}
 
   undici-types@6.21.0: {}
 
