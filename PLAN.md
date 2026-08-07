@@ -4,7 +4,7 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 4 complete. Next up: Phase 5 — aggregation + analytics.
+**Status:** Phase 5 complete. Next up: Phase 6 — dashboard + QR.
 
 ---
 
@@ -376,21 +376,75 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 
 ## Phase 5 — Aggregation + analytics
 
-- [ ] **Carried from Phase 4:** `kill -9` test proving at-least-once redelivery rather than loss
-- [ ] Aggregator: 1-min tumbling windows in memory → upserts into rollups + `PFADD` HLL + `links.click_count`
-- [ ] `click_rollups_hourly`, `click_rollups_daily`, `link_uniques` (raw SQL migrations)
-- [ ] Late/out-of-order events land in the correct historical bucket — verified by replay test
-- [ ] Retention: raw 90 d, hourly 13 mo, daily forever. Configurable + pruning job
-- [ ] `pnpm seed:bulk --rows` — resumable, COPY-based, Zipfian link distribution, 50M rows
-- [ ] Raise Docker VM to ~11 GB before this phase
-- [ ] Analytics endpoints, **rollups only** — falling back to raw events for a UI query is a bug
-- [ ] `data_freshness_seconds` on every response
-- [ ] Timezone-aware bucketing (`AT TIME ZONE`)
-- [ ] 60 s Redis cache on breakdowns, keyed on full query params
-- [ ] Keyset pagination; streamed CSV export
-- [ ] `?include_bots=false` as the default
+- [x] **Carried from Phase 4:** `kill -9` test proving at-least-once redelivery rather than loss
+- [x] Aggregator: 1-min tumbling windows in memory → upserts into rollups + `PFADD` HLL + `links.click_count`
+- [x] `click_rollups_hourly`, `click_rollups_daily`, `link_uniques` (raw SQL migrations)
+- [x] Late/out-of-order events land in the correct historical bucket — verified by replay test
+- [x] Retention: raw 90 d, hourly 13 mo, daily forever. Configurable + pruning job
+- [x] `pnpm seed:bulk --rows` — resumable, COPY-based, Zipfian link distribution, 50M rows
+- [x] Raise Docker VM to ~11 GB before this phase — 11 GB / 10 CPUs, verified in effect
+- [x] Analytics endpoints, **rollups only** — falling back to raw events for a UI query is a bug
+- [x] `data_freshness_seconds` on every response
+- [x] Timezone-aware bucketing (`AT TIME ZONE`)
+- [x] 60 s Redis cache on breakdowns, keyed on full query params
+- [x] Keyset pagination; streamed CSV export
+- [x] `?include_bots=false` as the default
+- [x] **Added mid-phase:** `click_rollups_link_daily` + `click_rollups_workspace_daily`, the two coarser grains `/me/stats` needed
+- [ ] **`/me/stats` under 200 ms** — 1,790 ms p50 after the fix, still ~10× over. Carried to Phase 7
 
 **DoD:** 50M rows seeded; analytics < 200 ms p95; out-of-order replay produces correct totals.
+**Two of three met.** 50M rows seeded; out-of-order replay correct; six of seven analytics
+endpoints inside 200 ms p95, `/me/stats` is not.
+
+**Verified:**
+
+| Check                         | Result                                                                                 |
+| ----------------------------- | -------------------------------------------------------------------------------------- |
+| Tests                         | 232 pass (26 aggregator, 42 cache, 82 core, 15 events, 27 ingest, 27 redirect, 13 api) |
+| Rows seeded                   | **50,000,000** click events, 24 GB                                                     |
+| Rollups vs raw, same question | 3.4 ms vs 417,000 ms — **124,225×** at p50                                             |
+| Analytics p95, per-link       | 11.8–186.1 ms across five endpoints, all inside 200 ms                                 |
+| `/me/stats`                   | 13,938 ms p50 → **1,790 ms** p50; target missed                                        |
+| `kill -9` redelivery          | 60,000 produced, 39,874 written before SIGKILL, **60,000 after, 0 lost, 0 dup**        |
+| Out-of-order replay           | 5 of 5 checks pass, including shuffled-vs-chronological byte equality                  |
+| Grain sizes                   | hourly 8,389 MB / daily 4,481 MB / link-daily 651 MB / workspace-daily **56 kB**       |
+
+**Deviations and caveats:**
+
+- **`/me/stats` misses the target by ~10×, and the remaining cost is irreducible without
+  more precomputation.** The workspace grain does its job — 186 rows, 4.7 ms. What is left
+  is `count(DISTINCT link_id)` at 4.9 s and a top-10 `GROUP BY link_id` at 15.2 s, both
+  over ~1.9M rows. Ranking 100k links over an arbitrary window means touching every link
+  active in it. The fix is a top-N materialised per standard window; carried to Phase 7.
+- **The rollups barely compress: 1.7× at the hourly grain.** Structural, not a tuning
+  fault — 448 dimension combinations per link-hour means most rollup rows hold one click.
+  Each grain that drops dimensions compresses better, which is the argument for the two new
+  ones. Full table in `docs/BENCHMARKS.md`.
+- **The seed generator is close to a worst case for bucketing.** It spreads each link's
+  clicks uniformly over 90 days; real traffic is bursty and would compress better. The
+  compression numbers are a floor. Fixing the generator was considered and deliberately not
+  done — it would mean re-seeding 50M rows for a more flattering number.
+- **`COPY` managed only 5,449 rows/sec and degraded as the table grew.** Three indexes per
+  row, one of them a btree on a random `event_id`. Same hypothesis as the Phase 4 ingest
+  curve turning over; the isolation belongs with the §17 index work.
+- **This box is I/O-bound, not CPU-bound, at this scale.** Postgres logged autovacuum
+  reading at 0.536 MB/s and a checkpoint with a 15-hour sync phase. The 124,225× rollup
+  result is partly an artifact of a 24 GB table not fitting an 11 GB VM — which is itself
+  the point, but it should not be read as a pure algorithmic result.
+- **Two harness bugs found.** The analytics benchmark defaulted to port 3000 and silently
+  measured an unrelated dev server; `pg_total_relation_size` on a partitioned parent
+  reported `click_events` as 0 bytes. Both fixed.
+- **The 50M-row seed does not populate `link_uniques`.** It writes `click_events` and
+  derives the count rollups in SQL, but the HyperLogLog lives in Redis and is only ever
+  written by the aggregator's streaming path. So `uniqueVisitors` reads as ~1 on the seeded
+  dataset while every click-count endpoint reads correctly. The streaming path is verified
+  by the aggregator's own tests and by `bench/late-events.mjs`; what is missing is seeded
+  HLL state, not the feature.
+- **Two bugs found by smoke-testing endpoints that had never been called.** The CSV export
+  handed Fastify an async generator, which it rejects at request time with "payload of
+  invalid type" — it needed `Readable.from`. The controller also declared `exportCsv` as
+  `async` with nothing to await. Both were in code written but never run.
+- **Consumer lag metric still not done** — still needs Prometheus, still Phase 7.
 
 ## Phase 6 — Dashboard + QR
 
@@ -439,6 +493,7 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 - [ ] **`work_mem` and sort spill** — plan going from external merge sort to in-memory quicksort
 - [ ] **Indexes deliberately not created, and why** — every index taxes writes
 - [ ] `pg_stat_statements` top-N evidence (not just hand-picked EXPLAINs)
+- [ ] **Carried from Phase 5:** `/me/stats` under 200 ms — a top-N and active-link count materialised per standard window
 - [ ] **UUIDv7 vs UUIDv4 insert throughput** — settles ADR 0002, which currently argues from theory
 - [ ] **Redirect-in-Nest vs standalone** (RSS, startup, p99 under load) — settles ADR 0003's central claim
 - [ ] Autovacuum on the append-only partitioned table — _three sentences on freeze thresholds, not a session_

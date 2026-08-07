@@ -24,6 +24,7 @@
     "migrate:deploy": "dotenv -e ../../.env -- prisma migrate deploy",
     "migrate:status": "dotenv -e ../../.env -- prisma migrate status",
     "seed:links": "dotenv -e ../../.env -- tsx scripts/seed-links.ts",
+    "seed:bulk": "dotenv -e ../../.env -- tsx scripts/seed-clicks.ts",
     "studio": "dotenv -e ../../.env -- prisma studio"
   },
   "dependencies": {
@@ -34,7 +35,10 @@
     "@shortly/core": "workspace:*",
     "@types/node": "^22.10.7",
     "dotenv-cli": "^8.0.0",
+    "@types/pg": "^8.11.10",
     "ioredis": "^5.4.2",
+    "pg": "^8.13.1",
+    "pg-copy-streams": "^6.0.6",
     "prisma": "^6.2.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"

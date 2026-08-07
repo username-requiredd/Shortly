@@ -28,6 +28,32 @@ services:
       - max_connections=200
       - -c
       - track_io_timing=on
+      # Tuned for the 50M-row phase. The image default is 128 MB of shared_buffers and
+      # 64 MB of maintenance_work_mem, which are fine for a demo and useless for a bulk
+      # load followed by index builds over tens of millions of rows.
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-2GB}
+      # Tells the planner how much the OS is likely caching. It reserves nothing; it only
+      # shifts the cost model towards index scans, which is what the analytics queries want.
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-5GB}
+      # Per-sort, per-node. Kept modest because a breakdown query with several sort nodes
+      # multiplies it, and 200 connections times a large value is how you OOM a database.
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-32MB}
+      # Index builds and VACUUM only, so it can be generous.
+      - -c
+      - maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-512MB}
+      # Bulk loading with the default 1 GB max_wal_size checkpoints constantly, and every
+      # checkpoint forces full-page writes for pages touched since the last one.
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_completion_target=0.9
+      # NVMe, not spinning rust. The default of 4.0 assumes a seek penalty that does not
+      # exist here and pushes the planner towards sequential scans it does not need.
+      - -c
+      - random_page_cost=1.1
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-shortly}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shortly_local_dev}
@@ -133,6 +159,35 @@ services:
       # itself rather than inferring throughput from the database. Host port left to
       # Docker so replicas do not collide when scaling.
       - '8081'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
+  aggregator:
+    build:
+      context: .
+      dockerfile: apps/aggregator/Dockerfile
+    # No container_name: scaling this across the consumer group is the point of having
+    # 12 partitions on clicks.enriched.
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-shortly}:${POSTGRES_PASSWORD:-shortly_local_dev}@postgres:5432/${POSTGRES_DB:-shortly}?schema=public
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      AGGREGATOR_FLUSH_INTERVAL_MS: ${AGGREGATOR_FLUSH_INTERVAL_MS:-2000}
+      AGGREGATOR_MAX_CELLS: ${AGGREGATOR_MAX_CELLS:-20000}
+      # Retention runs here, guarded by a Postgres advisory lock so scaling this service
+      # does not mean N replicas racing to drop the same partition.
+      RETENTION_ENABLED: ${RETENTION_ENABLED:-true}
+      RETENTION_RAW_DAYS: ${RETENTION_RAW_DAYS:-90}
+      RETENTION_HOURLY_MONTHS: ${RETENTION_HOURLY_MONTHS:-13}
+    ports:
+      - '8082'
     depends_on:
       postgres:
         condition: service_healthy

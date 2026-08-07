@@ -12,6 +12,7 @@ WORKDIR /repo
 
 # Manifests first so the dependency layer caches independently of source changes.
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc ./
+COPY apps/aggregator/package.json apps/aggregator/
 COPY apps/api/package.json apps/api/
 COPY apps/ingest/package.json apps/ingest/
 COPY apps/redirect/package.json apps/redirect/

@@ -4,7 +4,7 @@ A Bitly-class link shortener, built to demonstrate three things with evidence ra
 adjectives: **layered caching**, a **measured redirect hot path**, and a **schema that
 stays fast at 50M+ click rows**.
 
-> **Status: Phase 4 of 8 — the event pipeline.** The rule for this repo: if a number is not in
+> **Status: Phase 5 of 8 — aggregation and analytics.** The rule for this repo: if a number is not in
 > [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with hardware, method, and a reproducible
 > script in [`bench/`](bench/), it does not appear here. See [`PLAN.md`](PLAN.md) for the
 > full plan and the target table.
@@ -95,6 +95,49 @@ atomic Lua token bucket in Redis — **exactly 100 admitted out of 500 simultane
 across 50 connections**. The redirect path uses an in-process limiter instead, because a
 Redis round trip on every redirect would undo most of what the caching phase bought.
 
+## Analytics over 50 million clicks
+
+Click events are pre-aggregated into rollup tables by a separate aggregator service, so no
+analytics query ever reads `click_events`. Falling back to raw events to answer a dashboard
+question is treated as a bug, not a slow path.
+
+The same question — daily clicks for one link over 30 days — asked both ways against
+50,000,000 rows:
+
+| Source                |        p50 |
+| --------------------- | ---------: |
+| `click_rollups_daily` | **3.4 ms** |
+| `click_events` (raw)  | 417,000 ms |
+
+**124,225×.** Three milliseconds against seven minutes. The gap is that wide partly because
+a 24 GB table does not fit in an 11 GB VM, so the raw side is disk-bound — at 30.5M rows the
+same comparison gave 460×. A 1.6× increase in rows made raw aggregation 143× slower, and
+that cliff is the more useful number.
+
+Six of seven analytics endpoints sit inside the 200 ms p95 target, between 11.8 ms and
+186.1 ms. **`GET /me/stats` does not** — it aggregates every link with no `link_id` to filter
+on, and after adding two coarser rollup grains it still costs 1,790 ms p50, down from
+13,938 ms. What is left is ranking 100k links over an arbitrary window, which needs a top-N
+materialised per window. That is carried to Phase 7 and recorded as a missed target rather
+than quietly dropped.
+
+Late and out-of-order events need no special handling: every write is
+`ON CONFLICT DO UPDATE SET count = count + EXCLUDED.count` keyed on the bucket the event
+says it belongs to, so a straggler increments its historical row. There is no watermark and
+no window to reopen. The same multiset of events, produced chronologically and shuffled,
+produces byte-identical buckets.
+
+A consumer killed with `SIGKILL` mid-batch, holding 20,126 unwritten events, recovered to
+**exactly 60,000 rows — none lost, none duplicated.** Offsets are committed after the
+durable write, and the unique index on `event_id` makes the redelivery a no-op.
+
+One result worth stating against interest: **the hourly rollups barely compress — 1.7×.**
+The grain is keyed on 448 dimension combinations per link-hour, so in the Zipfian tail most
+rollup rows hold a single click. Each grain that drops dimensions compresses better, down to
+186 rows and 56 kB for the whole-workspace daily totals.
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) has the full table and the caveat that the seed
+generator is close to a worst case for bucketing.
+
 ## Quickstart
 
 Requires **Node 22**, **pnpm 9**, and **Docker**.
@@ -169,16 +212,20 @@ credentials, and links back to the shortener itself are all refused.
 
 ## Commands
 
-| Command                                                     | Does                                          |
-| ----------------------------------------------------------- | --------------------------------------------- |
-| `pnpm dev:up` / `pnpm dev:down`                             | Start / stop the local stack                  |
-| `pnpm dev:reset`                                            | Tear down **including volumes**, then restart |
-| `pnpm db:migrate`                                           | Create and apply a migration                  |
-| `pnpm db:studio`                                            | Prisma Studio                                 |
-| `pnpm seed`                                                 | Seed 100k links, write `bench/data/codes.txt` |
-| `pnpm bench:codec`                                          | Short code encode/decode microbenchmark       |
-| `pnpm lint` / `pnpm typecheck` / `pnpm build` / `pnpm test` | What CI runs                                  |
-| `pnpm format`                                               | Write Prettier formatting                     |
+| Command                                                     | Does                                                        |
+| ----------------------------------------------------------- | ----------------------------------------------------------- |
+| `pnpm dev:up` / `pnpm dev:down`                             | Start / stop the local stack                                |
+| `pnpm dev:reset`                                            | Tear down **including volumes**, then restart               |
+| `pnpm db:migrate`                                           | Create and apply a migration                                |
+| `pnpm db:studio`                                            | Prisma Studio                                               |
+| `pnpm seed`                                                 | Seed 100k links, write `bench/data/codes.txt`               |
+| `pnpm seed:bulk -- --rows 50000000`                         | COPY-seed click events, resumable, then rebuild the rollups |
+| `pnpm bench:codec`                                          | Short code encode/decode microbenchmark                     |
+| `pnpm bench:analytics`                                      | Analytics endpoint latency, and rollups vs raw              |
+| `pnpm bench:late-events`                                    | Out-of-order aggregation correctness                        |
+| `pnpm bench:hard-kill`                                      | `SIGKILL` mid-batch, assert no loss and no duplication      |
+| `pnpm lint` / `pnpm typecheck` / `pnpm build` / `pnpm test` | What CI runs                                                |
+| `pnpm format`                                               | Write Prettier formatting                                   |
 
 Load tests run k6 as a container on the compose network — never against a published host
 port, because Docker Desktop proxies those through userspace and the extra hop corrupts

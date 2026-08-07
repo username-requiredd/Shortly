@@ -16,6 +16,11 @@ in the README that is not in this file first.
 | Redis     | redis-stack-server 7.4, no persistence                               |
 | Dataset   | 99,997 links                                                         |
 
+**Phase 5 changed these.** That phase runs on a **11 GB / 10 CPU** VM with Postgres tuned
+(`shared_buffers=2GB`, `effective_cache_size=5GB`, `max_wal_size=4GB`) over **50,000,000
+click events**. Its numbers are not comparable with the phases above, and its section says
+so again where the results are.
+
 Latency figures are the **median of three 60-second runs** with a 20-second warmup
 discarded, min–max spread in brackets. The load generator runs as a container on the
 compose network, never against a published host port. All latency scenarios use k6's
@@ -377,6 +382,200 @@ passes without executing the code it names is worse than no test.
 
 ---
 
+## Phase 5 — aggregation and analytics
+
+Run conditions differ from every phase above and the comparison is not like-for-like: the
+Docker VM was raised to **11 GB / 10 CPUs** for this phase, Postgres runs with
+`shared_buffers=2GB`, `effective_cache_size=5GB`, `work_mem=32MB` and
+`max_wal_size=4GB`, and the dataset is **50,000,000 click events** rather than 99,997
+links and nothing else.
+
+| Relation                        |       Rows |    Size |
+| ------------------------------- | ---------: | ------: |
+| `click_events`                  | 50,000,000 |   24 GB |
+| `click_rollups_hourly`          | 29,787,076 | 8389 MB |
+| `click_rollups_daily`           | 16,647,253 | 4481 MB |
+| `click_rollups_link_daily`      |  5,634,276 |  651 MB |
+| `click_rollups_workspace_daily` |        186 |   56 kB |
+
+### The number the rollups exist for
+
+`bench/analytics-queries.mjs`, same question both ways — daily clicks for one link over 30
+days, on the busiest link in the set (4,890,705 clicks):
+
+| Source                | p50 (ms) | p95 (ms) |
+| --------------------- | -------: | -------: |
+| `click_rollups_daily` |  **3.4** |      5.4 |
+| `click_events` (raw)  |  417,000 |  484,635 |
+
+**124,225× at p50.** Seven minutes versus three milliseconds.
+
+That multiple is larger than it deserves to be, and the reason matters: at 24 GB the raw
+table does not fit in an 11 GB VM with 2 GB of shared buffers, so the raw side is bound by
+disk, not by CPU. The same comparison at 30.5M rows — measured earlier the same day, before
+the seed was topped up — gave 6.4 ms against 2,942 ms, a 460× gap. A 1.6× increase in rows
+produced a 143× increase in raw query time. **That cliff is the finding**, more than either
+ratio: aggregating raw events degrades non-linearly once the working set stops fitting in
+memory, which is exactly the point at which someone starts wondering whether they need a
+column store. They need a `GROUP BY` that ran once.
+
+### Analytics endpoints at 50M rows
+
+30 runs after 5 warmup, from the host. Target is p95 < 200 ms.
+
+| Endpoint                                      | p50 (ms) | p95 (ms) | max (ms) | Under 200 ms |
+| --------------------------------------------- | -------: | -------: | -------: | ------------ |
+| `GET /links/:id/stats` (30d)                  |      8.5 |     13.9 |     15.2 | yes          |
+| `GET /links/:id/timeseries` (30d, day, UTC)   |      8.6 |     11.8 |     13.4 | yes          |
+| `GET /links/:id/timeseries` (30d, day, Tokyo) |     87.4 |    186.1 |    198.1 | yes          |
+| `GET /links/:id/timeseries` (7d, hour)        |     23.5 |     27.6 |     31.5 | yes          |
+| `GET /links/:id/breakdown` (country)          |     10.7 |     12.9 |     13.0 | yes          |
+| `GET /links/:id/breakdown` (referrer)         |      9.9 |     12.2 |     12.6 | yes          |
+| `GET /me/stats` (30d)                         |  2,044.3 |  3,011.0 |  3,019.3 | **NO**       |
+
+The timezone row is the one worth reading twice. A UTC day series reads
+`click_rollups_daily` directly at 11.8 ms; `Asia/Tokyo` cannot, because a Tokyo day is not
+a UTC day, so it re-buckets `click_rollups_hourly` with `AT TIME ZONE` and costs 186.1 ms —
+**15× more, and inside the target by 14 ms.** Timezone-aware bucketing is not free, and on
+this dataset it is one row away from being a missed target.
+
+### `/me/stats`: the endpoint with no `link_id` in the predicate
+
+Every other analytics query filters by link and rides the primary key of
+`click_rollups_daily`. The workspace endpoint aggregates every link, so it scanned a third
+of a 4.5 GB table — past the country, device and referrer columns it never reads — to
+answer three questions about totals.
+
+Measured at 30.5M rows it cost **p50 13,937 ms, p95 71,358 ms, max 190,805 ms**. Against a
+200 ms target.
+
+The fix was not an index. It was rolling up along the dimensions the query does not ask
+about — the same argument that justified rollups over raw events, applied one level
+further — plus issuing the three reads concurrently instead of in sequence:
+
+| Stage                                            | Rows scanned |  p50 (ms) |  p95 (ms) |
+| ------------------------------------------------ | -----------: | --------: | --------: |
+| Scanning `click_rollups_daily` (at 30.5M events) |        ~3.6M |    13,938 |    71,358 |
+| New grains, queries in sequence (at 50M events)  |        ~1.9M |     2,044 |     3,011 |
+| New grains, queries in parallel (at 50M events)  |        ~1.9M | **1,790** | **2,013** |
+
+**The target is still missed by roughly 10×**, on a dataset 1.6× larger than the one the
+first row was measured on. What each of the three reads now costs, measured individually:
+
+| Query                                       | Table                           |       Time |
+| ------------------------------------------- | ------------------------------- | ---------: |
+| `sum(count)` — total clicks                 | `click_rollups_workspace_daily` | **4.7 ms** |
+| `count(DISTINCT link_id)` — active links    | `click_rollups_link_daily`      |   4,933 ms |
+| `GROUP BY link_id ... LIMIT 10` — top links | `click_rollups_link_daily`      |  15,219 ms |
+
+The workspace grain works exactly as intended: 186 rows, 56 kB, 4.7 ms. The remaining cost
+is entirely the two questions that are irreducibly per-link. Ranking 100k links over an
+arbitrary 30-day window means touching every link that was active in it, and no grain
+short of one precomputed per window can avoid that. **That is the honest state: the
+endpoint is 35× faster and still an order of magnitude off.** The fix — a top-N and
+active-link count materialised for the standard windows — is carried to Phase 7, where the
+rest of the index and rollup analysis lives.
+
+### The rollups barely compress, and that is a real result
+
+30.5M events produced 19.6M hourly rows. 50M produced 29.8M. **1.7× — pre-aggregation is
+supposed to buy two to three orders of magnitude.**
+
+The cause is structural rather than a tuning mistake. The hourly grain is keyed on
+`link × hour × country × device × referrer × is_bot`, and the seeded data has 8 countries,
+4 device types, 7 referrers and 2 bot states: **448 combinations per link-hour.** A rollup
+row only holds more than one click when a link-hour receives more than a few hundred
+clicks, and under Zipf(1.1) over 100k links only the head does. Every row in the tail is
+one click, stored more expensively than the raw event it came from.
+
+Each grain that drops dimensions compresses better than the one above it, which is the
+whole argument in one table:
+
+| Grain           | Key                                   |       Rows | Rows per event |
+| --------------- | ------------------------------------- | ---------: | -------------: |
+| raw             | —                                     | 50,000,000 |           1.00 |
+| hourly          | link, hour, country, device, ref, bot | 29,787,076 |           0.60 |
+| daily           | link, day, country, device, ref, bot  | 16,647,253 |           0.33 |
+| link-daily      | link, day, bot                        |  5,634,276 |           0.11 |
+| workspace-daily | day, bot                              |        186 |      0.0000037 |
+
+One caveat, stated because it cuts against the finding: `seed-clicks.ts` spreads each
+link's clicks **uniformly across the full 90-day window**, so a link with 300 clicks
+touches ~300 distinct hours. Real link traffic is bursty — shared, spiking for a day or
+two, then dying — which concentrates clicks into far fewer buckets and compresses better.
+This is close to the worst case for hourly bucketing, and the numbers above should be read
+as a floor, not as what production data would do.
+
+### Batch build cost
+
+From `pnpm seed:bulk --rows 50000000`, on the 19.44M rows that were missing:
+
+| Step                       |       Rows | Seconds | Rate         |
+| -------------------------- | ---------: | ------: | ------------ |
+| `COPY` into `click_events` | 19,440,000 | 3,567.8 | 5,449 rows/s |
+| Rebuild hourly             | 29,723,711 | 5,022.9 | —            |
+| Rebuild daily              | 16,583,888 | 1,943.3 | —            |
+| Rebuild link-daily         |  5,634,276 | 4,781.4 | —            |
+| Rebuild workspace-daily    |        186 |     1.9 | —            |
+
+5,449 rows/sec is poor for `COPY`, which should manage tens of thousands, and the rate
+**degraded as the table grew** — 8,163/s early in the run, 4,263/s in the middle, 5,449/s
+overall. Three indexes are maintained per row and the unique index on `event_id` is a btree
+over random values, so every insert dirties a random page in an index far larger than
+memory. This is the same shape as the Phase 4 finding that ingest throughput turned over
+between two and four consumers, and it is the same hypothesis: the bottleneck is index
+maintenance on random keys, not the write path. Postgres logged an autovacuum on
+`click_rollups_daily` averaging **0.536 MB/s** of reads and a checkpoint whose sync phase
+took 15 hours of wall time — this box's I/O is the limiting resource for the whole phase,
+and every number in this section should be read with that in mind.
+
+### Correctness
+
+`bench/hard-kill.ps1` — the Phase 4 carry-over, `SIGKILL` mid-batch:
+
+| Metric                 |      Value |
+| ---------------------- | ---------: |
+| Events produced        |     60,000 |
+| Written before SIGKILL |     39,874 |
+| Rows after recovery    | **60,000** |
+| Lost                   |      **0** |
+| Duplicated             |      **0** |
+
+Clean shutdown was already proven in Phase 4; this is the case that actually happens — an
+OOM kill, a node failure, `kubectl delete pod --force`. The consumer was killed with 20,126
+events still unwritten, and recovered to exactly the right number. Offsets committed after
+the durable write give redelivery; the per-partition unique index on `event_id` makes the
+redelivery a no-op. At-least-once delivery with an idempotent write is an exactly-once
+outcome.
+
+`bench/late-events.mjs` — out-of-order aggregation, against a live aggregator:
+
+| Check                                                          | Result |
+| -------------------------------------------------------------- | ------ |
+| Late events land in their own day, not today                   | PASS   |
+| Shuffled arrival produces the same buckets as chronological    | PASS   |
+| A straggler increments the existing row rather than adding one | PASS   |
+| Hourly and daily totals agree                                  | PASS   |
+| Daily total matches the events produced                        | PASS   |
+
+The second check is the one that would be embarrassing to get wrong. The same multiset of
+events, produced chronologically and produced shuffled, yields byte-identical bucket
+distributions — because every write is
+`ON CONFLICT DO UPDATE SET count = count + EXCLUDED.count` keyed on the bucket the event
+says it belongs to. No watermark, no lateness threshold, no window to reopen.
+
+### Two harness bugs found and fixed
+
+- **The analytics benchmark was pointed at the wrong port.** Its default was
+  `localhost:3000`; compose publishes the API on 3001. It did not fail loudly — it found an
+  unrelated dev server on 3000 and died parsing HTML as JSON.
+- **`click_events` reported "0 bytes".** `pg_total_relation_size` on a partitioned parent
+  returns the parent's own size, and the parent holds no rows. The real answer is 24 GB.
+  `pg_partition_tree` fixes it, but returns no rows for an ordinary table, so the query has
+  to branch on `relkind` to cover both shapes.
+
+---
+
 ## Short code codec
 
 `bench/codec.mjs`, 2,000,000 iterations after a 200,000-iteration warmup.
@@ -428,3 +627,12 @@ Recorded so the gaps are visible rather than implied:
 - **Connection pool sizing.** The knee-curve bottleneck is a hypothesis — Phase 7.
 - **Cold start under load**, and the cross-instance stampede that a Redis lock would
   address. Singleflight is per-process; the multi-instance case is untested.
+- **`/me/stats` under 200 ms.** 1,790 ms p50 after the workspace grain — 35× better and
+  still an order of magnitude short. Needs a top-N materialised per window — Phase 7.
+- **Streaming aggregation throughput.** The aggregator's correctness is measured; how many
+  events per second it sustains before the window flush becomes the bottleneck is not.
+  Phase 5 measured the batch path, which is a different code path from the one that runs in
+  production.
+- **Rollup compression on realistic traffic.** The 1.7× hourly figure comes from a
+  generator that spreads clicks uniformly over 90 days, which is close to a worst case.
+  What bursty traffic would compress to is unmeasured.
