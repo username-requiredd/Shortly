@@ -36,7 +36,8 @@
     "bench:analytics": "node bench/analytics-queries.mjs",
     "bench:late-events": "node bench/late-events.mjs",
     "bench:hard-kill": "powershell -NoProfile -File bench/hard-kill.ps1",
-    "bench:redirect": "powershell -NoProfile -File bench/run-baseline.ps1"
+    "bench:redirect": "powershell -NoProfile -File bench/run-baseline.ps1",
+    "e2e": "pnpm --filter @shortly/e2e test:e2e"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",

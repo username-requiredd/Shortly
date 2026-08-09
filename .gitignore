@@ -10,6 +10,13 @@ node_modules/
 # build caches
 .turbo/
 *.tsbuildinfo
+.next/
+next-env.d.ts
+
+# playwright
+playwright-report/
+test-results/
+.playwright/
 
 # Logs
 logs

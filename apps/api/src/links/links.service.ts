@@ -136,10 +136,30 @@ export class LinksService {
     // Keyset, not OFFSET. Page 5,000 costs the same as page 1 because the index seeks
     // straight to the cursor instead of counting past everything before it. Phase 7
     // measures the difference.
+    // `contains` compiles to LIKE '%term%', and a leading wildcard cannot use a btree
+    // index — this is a sequential scan filtered by the keyset window. Acceptable at the
+    // scale a single user's link list reaches, and deliberately not solved with a trigram
+    // index or a tsvector column: that is an index to maintain on every write, bought for
+    // a feature nobody has yet used on more than a few thousand rows. Phase 7's §17 work
+    // is where it gets measured and, if the number justifies it, indexed.
+    const search = query.search?.trim();
+
     const links = await this.prisma.link.findMany({
       where: {
         deletedAt: null,
         ...(query.cursor === undefined ? {} : { id: { lt: query.cursor } }),
+        ...(query.tag === undefined ? {} : { tags: { has: query.tag } }),
+        ...(search === undefined || search === ''
+          ? {}
+          : {
+              OR: [
+                // Case-sensitive by necessity, not choice: short_code is citext-free on
+                // purpose (ADR 0001) because folding case would halve the keyspace.
+                { shortCode: { contains: search } },
+                { title: { contains: search, mode: 'insensitive' as const } },
+                { longUrl: { contains: search, mode: 'insensitive' as const } },
+              ],
+            }),
       },
       orderBy: { id: 'desc' },
       take: query.limit + 1,

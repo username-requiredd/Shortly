@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ApiKeysModule } from '../api-keys/api-keys.module';
 import { CacheModule } from '../cache/cache.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { RedisModule } from '../redis/redis.module';
@@ -9,7 +10,7 @@ import { LinksService } from './links.service';
 import { ShortCodeAllocator } from './shortcode-allocator';
 
 @Module({
-  imports: [PrismaModule, RedisModule, CacheModule],
+  imports: [PrismaModule, RedisModule, CacheModule, ApiKeysModule],
   controllers: [LinksController],
   providers: [LinksService, ShortCodeAllocator, ExpirySweeperService, CreateRateLimitGuard],
 })

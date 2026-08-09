@@ -1,3 +1,7 @@
 packages:
   - 'apps/*'
   - 'packages/*'
+  # End-to-end tests are their own package rather than living under apps/web: they drive
+  # the dashboard, the API and the redirect service together, so they belong to none of
+  # them and depend on all three being up.
+  - 'e2e'

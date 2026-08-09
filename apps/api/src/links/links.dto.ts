@@ -47,6 +47,15 @@ export const listLinksSchema = z
     // therefore time-ordered, so ordering by id is ordering by creation time and no
     // separate sort column is needed.
     cursor: z.string().uuid().optional(),
+
+    // Substring match across the short code, title and destination. Bounded because it
+    // becomes a LIKE with a leading wildcard, which cannot use a btree index — see the
+    // note in LinksService.list.
+    search: z.string().min(1).max(200).optional(),
+
+    // Exact tag match, not a substring. Tags are a controlled vocabulary the user typed
+    // themselves; matching "web" against "webhook" would be surprising.
+    tag: z.string().min(1).max(50).optional(),
   })
   .strict();
 

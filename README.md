@@ -4,7 +4,7 @@ A Bitly-class link shortener, built to demonstrate three things with evidence ra
 adjectives: **layered caching**, a **measured redirect hot path**, and a **schema that
 stays fast at 50M+ click rows**.
 
-> **Status: Phase 5 of 8 — aggregation and analytics.** The rule for this repo: if a number is not in
+> **Status: Phase 6 of 8 — dashboard and QR.** The rule for this repo: if a number is not in
 > [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with hardware, method, and a reproducible
 > script in [`bench/`](bench/), it does not appear here. See [`PLAN.md`](PLAN.md) for the
 > full plan and the target table.
@@ -137,6 +137,52 @@ rollup rows hold a single click. Each grain that drops dimensions compresses bet
 186 rows and 56 kB for the whole-workspace daily totals.
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) has the full table and the caveat that the seed
 generator is close to a worst case for bucketing.
+
+## Dashboard, QR codes, and API keys
+
+A Next.js 15 dashboard on the App Router: link list with search and tag filters, per-link
+detail with a Recharts time series, breakdowns, and a geo choropleth projected with `d3-geo`
+into plain SVG. The live click counter polls every three seconds rather than using SSE —
+clicks arrive through Kafka and a two-second aggregator flush, so the server never *knows*
+a click became visible, and an SSE endpoint would be a poll with extra connection state and
+a reconnect path to get wrong.
+
+**QR codes are content-addressed.** The cache key is the sha256 of every parameter that
+affects a pixel; the bytes live in MinIO, the object name in Redis. That is what makes
+`public, max-age=31536000, immutable` an honest promise rather than a bet — change any
+parameter and you are asking for a different ETag, so the bytes behind a given URL can never
+change. A conditional request is answered from the hash alone, without touching the object
+store.
+
+Error correction defaults to level M and is **forced to H whenever a logo is overlaid**. A
+logo destroys the modules underneath it; at level M there is not enough redundancy to
+reconstruct them, and the result is a code that scans on one phone and not another — an
+intermittent failure nobody tests for. The response says `x-qr-error-correction: H` rather
+than silently returning something other than what was asked for.
+
+The test that matters is that a generated QR **decodes back** to the correct short URL —
+rasterised and read with `jsQR`, at every error-correction level. Producing an image that
+looks like a QR code proves nothing.
+
+API keys are hashed with **sha256, not argon2**, and
+[ADR 0010](docs/adr/0010-sha256-for-api-keys-not-argon2.md) argues why: a 190-bit random key
+has no candidate list to enumerate, so a slow KDF adds ~50–100 ms to every authenticated
+request and buys nothing. Argon2 stays where it belongs, on passwords. Keys make Phase 3's
+rate-limit tiers real for the first time — anonymous 10/hour, FREE 100/day, PRO 10,000/day,
+attributed to the key instead of the address.
+
+> **The key management page is not itself authenticated.** There is no login yet (D11, ADR
+> 0009) and the deployment is single-user by D9, so anyone who can reach the API can mint a
+> key. Do not expose the API port.
+
+A Playwright e2e proves the whole thing is connected: create a link in the dashboard, hit
+the redirect, and watch the click arrive through Kafka, the ingest consumer and the
+aggregator into the rollups and back out to the browser — **in about 40 seconds.**
+
+That test also found something worth keeping. Its simulated click was classified as a bot
+and filtered straight out of the analytics, because it sent a Chrome user-agent with no
+`Accept-Language` header — exactly what an API client spoofing a UA string looks like. The
+classifier was right; the test was faking a browser badly.
 
 ## Quickstart
 

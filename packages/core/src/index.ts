@@ -24,3 +24,14 @@ export {
   type UrlValidationOptions,
 } from './url';
 export { LOOKUP_CODE_PATTERN, isLookupCodeShape } from './code-shape';
+export {
+  API_KEY_PATTERN,
+  API_KEY_PREFIX,
+  KEY_ID_LENGTH,
+  SECRET_LENGTH,
+  displayApiKey,
+  generateApiKey,
+  hashApiKey,
+  parseAuthorizationHeader,
+  type GeneratedApiKey,
+} from './api-key';

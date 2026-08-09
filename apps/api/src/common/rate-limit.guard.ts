@@ -2,6 +2,7 @@ import { HttpException, Injectable, Logger } from '@nestjs/common';
 import type { CanActivate, ExecutionContext } from '@nestjs/common';
 import { RATE_LIMIT_POLICIES, RateLimiter, rateLimitHeaders, rateLimitKey } from '@shortly/cache';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import type { WithApiKey } from './api-key.guard';
 
 /**
  * Per-IP limit on link creation.
@@ -26,13 +27,26 @@ export class CreateRateLimitGuard implements CanActivate {
     const request = http.getRequest<FastifyRequest>();
     const reply = http.getResponse<FastifyReply>();
 
-    const decision = await this.limiter.check(
-      rateLimitKey('ip-create', request.ip),
-      // Anonymous is the only tier that exists today. Once authentication lands, an
-      // authenticated caller selects freeCreate or proCreate by plan and the key becomes
-      // the API key or user id instead of the address.
-      RATE_LIMIT_POLICIES.anonymousCreate,
-    );
+    // Phase 3 defined per-API-key tiers and left them inert, because there was nothing to
+    // attribute a request to. There is now: OptionalApiKeyGuard resolves a presented key
+    // before this runs, so an authenticated caller is limited by *key* and an anonymous one
+    // by address.
+    //
+    // Scoping by key rather than by IP is the point of having keys at all. A team behind
+    // one NAT shares an address, so a per-IP quota tuned for abuse punishes them for each
+    // other's traffic; a key identifies the caller regardless of where they connect from.
+    const apiKey = (request as FastifyRequest & WithApiKey).apiKey;
+
+    const [scope, identifier, policy] =
+      apiKey === undefined
+        ? (['ip-create', request.ip, RATE_LIMIT_POLICIES.anonymousCreate] as const)
+        : ([
+            'key-create',
+            apiKey.id,
+            apiKey.tier === 'PRO' ? RATE_LIMIT_POLICIES.proCreate : RATE_LIMIT_POLICIES.freeCreate,
+          ] as const);
+
+    const decision = await this.limiter.check(rateLimitKey(scope, identifier), policy);
 
     // Headers on every response, not only refusals: a client that can see it has three
     // creates left does not need to discover the limit by hitting it.

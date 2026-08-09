@@ -21,4 +21,12 @@ export const cacheKeys = {
 
   /** Pub/sub channel carrying codes whose L1 entries must be dropped fleet-wide. */
   invalidationChannel: 'shortly:link-invalidated',
+
+  /**
+   * Object name of a rendered QR, keyed by the sha256 of every parameter that affects the
+   * pixels. Content-addressed, so this entry never needs invalidating: change any input and
+   * you are asking about a different key, and the old object stays valid for anyone still
+   * requesting the old parameters.
+   */
+  qrObject: (hash: string): string => `qr:${hash}`,
 } as const;

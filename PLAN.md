@@ -4,7 +4,7 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 5 complete. Next up: Phase 6 — dashboard + QR.
+**Status:** Phase 6 complete. Next up: Phase 7 — scale + observability.
 
 ---
 
@@ -448,17 +448,66 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 
 ## Phase 6 — Dashboard + QR
 
-- [ ] Next.js 15 App Router, React 19, Tailwind, TanStack Query, Recharts
-- [ ] Link list (search/filter/tags), per-link detail, time series, geo choropleth, breakdowns
-- [ ] Live click ticker (SSE or polling)
-- [ ] Bulk CSV import/export, API key management
-- [ ] QR: on-demand SVG/PNG, content-addressed cache key = sha256(all render params), bytes in MinIO, URL in Redis
-- [ ] `public, max-age=31536000, immutable` + strong ETag
-- [ ] EC level M default, forced H when a logo is overlaid
-- [ ] Test: generated QR **decodes back** to the correct short URL
-- [ ] Playwright e2e: create link → hit it → click appears in dashboard
+- [x] Next.js 15 App Router, React 19, Tailwind, TanStack Query, Recharts
+- [x] Link list (search/filter/tags), per-link detail, time series, geo choropleth, breakdowns
+- [x] Live click ticker (SSE or polling) — polling at 3 s, see deviations for why not SSE
+- [x] Bulk CSV import/export, API key management
+- [x] QR: on-demand SVG/PNG, content-addressed cache key = sha256(all render params), bytes in MinIO, URL in Redis
+- [x] `public, max-age=31536000, immutable` + strong ETag
+- [x] EC level M default, forced H when a logo is overlaid
+- [x] Test: generated QR **decodes back** to the correct short URL
+- [x] Playwright e2e: create link → hit it → click appears in dashboard
+- [x] **Added mid-phase:** API keys with sha256 hashing, making Phase 3's per-key rate-limit tiers live
+- [x] **Added mid-phase:** `search` and `tag` filters on `GET /links`, which the list page needed and the API did not have
+- [ ] `web` container image — builds on the host, blocked in Docker by a DNS failure. See deviations
 
 **DoD:** e2e passes end to end; QR decodes correctly. _Clean and dense is the bar — polish does not eat Phase 7._
+**Both met.** 3 of 3 Playwright specs pass against a production build and the real pipeline.
+
+**Verified:**
+
+| Check                    | Result                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------- |
+| Tests                    | 257 pass (93 core, 42 cache, 27 api, 27 redirect, 27 ingest, 26 aggregator, 15 events) + 3 e2e |
+| e2e                      | create link → hit redirect → **click visible in the dashboard in ~40 s**       |
+| QR decodes               | rendered PNG reads back to the exact short URL at every EC level               |
+| QR caching               | first request `x-qr-cache: miss`, second `hit`; ETag 304 for strong, weak and `*` |
+| Logo forces H            | `?logo=true&ecLevel=L` responds `x-qr-error-correction: H`                     |
+| Rate-limit tiers         | anonymous **10**, FREE key **100**, PRO key **10,000** — Phase 3's inert scopes now live |
+| API keys                 | minted once, sha256-stored, revocable; raw value never retrievable             |
+
+**Deviations and caveats:**
+
+- **A latent Phase 1 bug surfaced and had to be fixed to proceed.** Every link creation was
+  failing with `23505` on `short_code`. The id counter lived in Redis, which runs with no
+  persistence, so a restart reset it and the allocator re-issued an entire block of spent
+  ids — which is also why the retry-3× mitigation could not absorb it. Moved to a Postgres
+  sequence; [ADR 0011](docs/adr/0011-id-allocation-moves-to-postgres.md).
+- **API keys are hashed with sha256, not argon2, and that is deliberate.** D11 chose argon2
+  for passwords and it stays there. A 190-bit random key has no candidate list to enumerate,
+  so a slow KDF would add ~50–100 ms to *every* authenticated request and buy nothing.
+  [ADR 0010](docs/adr/0010-sha256-for-api-keys-not-argon2.md).
+- **The API key management page is not itself authenticated.** There is no login (D11/ADR
+  0009 remain unscheduled) and D9 makes this single-user, so anyone who can reach the API
+  can mint a key. Stated in the UI and the README rather than hidden behind a shared secret
+  that would look like security without being any.
+- **Ticker polls at 3 s rather than using SSE.** Clicks arrive through Kafka and a 2 s
+  aggregator flush, so the server never *knows* a click became visible — an SSE endpoint
+  would be a poll with extra connection state and a reconnect path to get wrong.
+- **Bulk import loops the single-link endpoint client-side.** A server-side bulk route would
+  be a second way to create a link that has to stay identical to the first. Fine for tens of
+  rows; the answer at thousands is a job, not a bigger timeout.
+- **The `web` container image does not build.** `pnpm install` inside the build fails with
+  `getaddrinfo EAI_AGAIN registry.npmjs.org` across three attempts — Docker's build network
+  cannot resolve DNS on this machine. The host build is clean and the e2e runs against it,
+  so this is an environment fault rather than a code one, but the compose stack is not yet
+  complete from a cold clone and that is an honest gap.
+- **The dashboard is dark-theme only.** Two themes means two accessible values for every
+  chart colour, axis and grid line, which is real work with no payoff for a single-operator
+  tool — and Phase 6's guardrail is that polish does not eat Phase 7.
+- **City, OS and browser breakdowns are still not implemented**, per ADR 0008: those
+  dimensions are too high-cardinality to roll up, and the dashboard only shows what the
+  rollups can answer.
 
 ## Phase 7 — Scale + observability
 
@@ -528,6 +577,8 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 | 0007 | Kafka (Redpanda) over RabbitMQ                      | 4     |
 | 0008 | Postgres rollups over ClickHouse                    | 5     |
 | 0009 | Auth: rolled on argon2 + jose, not Lucia or Auth.js | —     |
+| 0010 | sha256 for API keys, not argon2                      | 6     |
+| 0011 | Id allocation moves to a Postgres sequence           | 6     |
 
 ## Risk register
 

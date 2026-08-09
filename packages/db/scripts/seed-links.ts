@@ -18,7 +18,6 @@ import { encodeShortCode, isDisallowedCode } from '@shortly/core';
 import Redis from 'ioredis';
 
 const BATCH_SIZE = 5_000;
-const ID_COUNTER_KEY = 'seq:link-id';
 
 function parseArgs(argv: string[]): { count: number; out: string } {
   let count = 100_000;
@@ -79,11 +78,19 @@ async function main(): Promise<void> {
     await mkdir(path.dirname(out), { recursive: true });
     await writeFile(out, `${codes.join('\n')}\n`, 'utf8');
 
-    // Never lower the counter: doing so would re-issue ids that already have links.
-    const current = Number((await redis.get(ID_COUNTER_KEY)) ?? '0');
-    if (current < count) {
-      await redis.set(ID_COUNTER_KEY, count);
-    }
+    // Push the sequence past everything just seeded, so the API never mints a code this
+    // script already used.
+    //
+    // setval, not a bare comparison: the sequence is the durable record of what has been
+    // issued, and `is_called = true` means the next nextval() returns a value strictly
+    // greater than what is passed here. GREATEST keeps it monotonic — a re-run with a
+    // smaller --count must never move it backwards, because that is precisely the bug that
+    // moving off the Redis counter fixed.
+    const rows = await prisma.$queryRaw<{ value: bigint }[]>`
+      SELECT setval('link_id_seq', GREATEST(last_value, ${count}::bigint), true) AS value
+      FROM link_id_seq
+    `;
+    const value = rows[0]?.value;
 
     await populateBloomFilter(redis, codes);
 
@@ -91,7 +98,7 @@ async function main(): Promise<void> {
     process.stdout.write(
       `\nseeded ${codes.length} links in ${seconds}s\n` +
         `codes written to ${out}\n` +
-        `${ID_COUNTER_KEY} is now ${Math.max(current, count)}\n`,
+        `link_id_seq is now ${value}\n`,
     );
   } finally {
     await prisma.$disconnect();

@@ -1,16 +1,29 @@
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { KEYSPACE, mintShortCode } from '@shortly/core';
-import { RedisService } from '../redis/redis.service';
+import { PrismaService } from '../prisma/prisma.service';
 
 /**
- * Ids are reserved from Redis a thousand at a time, so link creation costs one Redis
- * round trip per thousand links rather than one per link. The trade is that a process
- * dying mid-block abandons whatever it had left — which is fine, because the keyspace
- * is 3.5 trillion and ids carry no meaning beyond being distinct.
+ * Ids are reserved a thousand at a time, so link creation costs one round trip per thousand
+ * links rather than one per link. A process dying mid-block abandons whatever it had left,
+ * which is fine: the keyspace is 3.5 trillion and ids carry no meaning beyond being
+ * distinct.
+ *
+ * ## Why this moved off Redis
+ *
+ * ADR 0001 kept this counter in Redis. The block-reservation idea was right; keeping the
+ * counter in a store configured with no persistence was not. A Redis restart lost the
+ * counter, the next reservation started from a value that had already been spent, and every
+ * create failed with a unique-constraint violation on `short_code` — an entire block of
+ * collisions, which is why the Phase 1 retry-3x-on-23505 path could not absorb it.
+ *
+ * The sequence lives in Postgres now, which is the same store that enforces the uniqueness
+ * this counter exists to avoid violating. A monotonic id that must never repeat is durable
+ * state, and durable state does not belong in a cache.
  */
 export const ID_BLOCK_SIZE = 1_000;
 
-export const ID_COUNTER_KEY = 'seq:link-id';
+/** Kept exported so the seed script and any future backfill agree on the name. */
+export const ID_SEQUENCE = 'link_id_seq';
 
 @Injectable()
 export class ShortCodeAllocator {
@@ -20,10 +33,10 @@ export class ShortCodeAllocator {
   private next = 0n;
   private last = -1n;
 
-  /** In-flight reservation, so N concurrent creates trigger one INCRBY, not N. */
+  /** In-flight reservation, so N concurrent creates trigger one nextval, not N. */
   private reservation: Promise<void> | null = null;
 
-  constructor(private readonly redis: RedisService) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   /** Mints a code that is guaranteed not to be reserved or profane. */
   async mint(): Promise<string> {
@@ -45,36 +58,41 @@ export class ShortCodeAllocator {
   }
 
   private async reserveBlock(): Promise<void> {
-    let end: number;
+    let start: bigint;
 
     try {
-      end = await this.redis.client.incrby(ID_COUNTER_KEY, ID_BLOCK_SIZE);
+      // The sequence increments by ID_BLOCK_SIZE, so one nextval() returns the first id of
+      // a block this instance owns exclusively.
+      const [row] = await this.prisma.$queryRaw<{ start: bigint }[]>`
+        SELECT nextval('link_id_seq') AS start
+      `;
+
+      if (row === undefined) throw new Error('nextval returned no row');
+      start = BigInt(row.start);
     } catch (error) {
-      // Deliberately not fail-open. Everywhere else in this system an unavailable Redis
-      // degrades to a slower path, but there is no safe fallback for id allocation:
-      // guessing would risk handing the same code to two links. Creation is not the hot
-      // path, so refusing is the right failure.
+      // Deliberately not fail-open. Everywhere else in this system an unavailable
+      // dependency degrades to a slower path, but there is no safe fallback for id
+      // allocation: guessing would risk handing the same code to two links. Creation is not
+      // the hot path, so refusing is the right failure.
       this.logger.error(
         `id block reservation failed: ${error instanceof Error ? error.message : String(error)}`,
       );
       throw new ServiceUnavailableException({ error: 'id_allocator_unavailable' });
     }
 
-    // INCRBY returns the value after incrementing, so this block is the half-open
-    // range (end - ID_BLOCK_SIZE, end], i.e. ids [end - ID_BLOCK_SIZE, end - 1].
-    const start = BigInt(end) - BigInt(ID_BLOCK_SIZE);
-
     if (start < 0n) {
-      throw new Error(`id counter ${ID_COUNTER_KEY} returned a negative block start (${start})`);
+      throw new Error(`${ID_SEQUENCE} returned a negative block start (${start})`);
     }
 
-    if (BigInt(end) > KEYSPACE) {
+    const end = start + BigInt(ID_BLOCK_SIZE) - 1n;
+
+    if (end > KEYSPACE) {
       // 3.5 trillion links in, this becomes someone's problem. Better a loud error than
       // silently wrapping and reissuing codes that already point somewhere.
       throw new Error(`id counter exhausted the ${KEYSPACE}-code keyspace`);
     }
 
     this.next = start;
-    this.last = BigInt(end) - 1n;
+    this.last = end;
   }
 }

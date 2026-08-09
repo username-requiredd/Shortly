@@ -11,6 +11,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { OptionalApiKeyGuard } from '../common/api-key.guard';
 import { CreateRateLimitGuard } from '../common/rate-limit.guard';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import type {
@@ -28,7 +29,9 @@ export class LinksController {
   constructor(private readonly links: LinksService) {}
 
   @Post()
-  @UseGuards(CreateRateLimitGuard)
+  // Order matters: the key guard populates request.apiKey, and the rate-limit guard reads
+  // it to choose a tier. Reversed, every caller would be limited as anonymous.
+  @UseGuards(OptionalApiKeyGuard, CreateRateLimitGuard)
   async create(
     @Body(new ZodValidationPipe(createLinkSchema)) body: CreateLinkInput,
   ): Promise<LinkResponse> {

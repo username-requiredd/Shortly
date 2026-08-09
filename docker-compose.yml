@@ -167,6 +167,28 @@ services:
       redpanda:
         condition: service_healthy
 
+  # QR bytes. Object storage rather than a Postgres column because a QR is an immutable
+  # blob addressed by the hash of its render parameters — exactly what object storage is
+  # for, and exactly what a row in a transactional database is not.
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    container_name: shortly-minio
+    command: server /data --console-address ':9001'
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-shortly}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-shortly_local_dev}
+    ports:
+      # 9000 is the S3 API, 9001 the web console.
+      - '9000:9000'
+      - '9001:9001'
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ['CMD', 'mc', 'ready', 'local']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   aggregator:
     build:
       context: .
@@ -265,6 +287,14 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-shortly}:${POSTGRES_PASSWORD:-shortly_local_dev}@postgres:5432/${POSTGRES_DB:-shortly}?schema=public
       REDIS_URL: redis://redis:6379
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      # What a QR encodes. The redirect service, not this one — a printed code has to
+      # resolve through the path built for resolving.
+      SHORT_URL_BASE: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: 9000
+      MINIO_BUCKET: ${MINIO_BUCKET:-shortly-qr}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-shortly}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-shortly_local_dev}
     ports:
       - '${API_PORT:-3000}:3000'
     depends_on:
@@ -272,6 +302,23 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    container_name: shortly-web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3002
+      HOSTNAME: '0.0.0.0'
+    ports:
+      - '${WEB_PORT:-3002}:3002'
+    depends_on:
+      - api
 
   # Load generator. Runs on this network so measurements never cross Docker Desktop's
   # host port proxy, which adds a userspace hop and would silently corrupt every latency
@@ -293,3 +340,4 @@ volumes:
   pgdata:
   redisdata:
   redpandadata:
+  miniodata:
