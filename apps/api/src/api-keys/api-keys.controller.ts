@@ -1,4 +1,13 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Post,
+} from '@nestjs/common';
 import { displayApiKey } from '@shortly/core';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import type { CreateApiKeyInput } from './api-keys.dto';

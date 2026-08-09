@@ -87,12 +87,7 @@ export class QrService {
 
     // Not awaited: the caller has the bytes, and a slow object store must not delay the
     // response it is only there to speed up next time.
-    void this.storage.put(
-      prepared.hash,
-      prepared.objectName,
-      rendered.body,
-      rendered.contentType,
-    );
+    void this.storage.put(prepared.hash, prepared.objectName, rendered.body, rendered.contentType);
 
     return { body: rendered.body, cached: false };
   }

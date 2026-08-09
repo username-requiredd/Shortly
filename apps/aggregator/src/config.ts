@@ -26,6 +26,25 @@ const envSchema = z.object({
   /** How often HyperLogLog cardinalities are copied from Redis into Postgres. */
   AGGREGATOR_SNAPSHOT_INTERVAL_MS: z.coerce.number().int().min(1_000).default(30_000),
 
+  /**
+   * How often the materialised /me/stats windows are recomputed.
+   *
+   * Much slower than the rollup flush, and the interval is set from a measurement rather
+   * than from taste. Over the 50M-row dataset one full pass costs, per window (both bot
+   * modes): 1 day 0.1 s, 7 days 0.8 s, 30 days 6.8 s, 90 days 6.9 s — about 15 s in total.
+   * At the 30 s that seemed reasonable before measuring, the refresh would occupy a backend
+   * half the time, permanently, to serve one endpoint. Five minutes puts it at ~5%.
+   *
+   * The cost is staleness: workspace totals can be five minutes behind while a link's own
+   * detail page is two seconds behind. That is visible rather than hidden — /me/stats
+   * reports the snapshot's own age in `dataFreshnessSeconds`, not the pipeline's.
+   */
+  AGGREGATOR_WINDOW_REFRESH_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .min(1_000)
+    .default(5 * 60 * 1_000),
+
   AGGREGATOR_DB_POOL_SIZE: z.coerce.number().int().min(1).max(100).default(10),
   AGGREGATOR_PORT: z.coerce.number().int().min(1).max(65535).default(8082),
 

@@ -55,14 +55,45 @@ process. That property is worth more than the milliseconds.
 - Anything both services need has to move to `packages/`, which is why the code-shape
   validator lives in `@shortly/core` rather than being inlined twice. That pressure is
   healthy; it keeps a single definition of what a valid code looks like.
-- The redirect service writes with raw SQL and owns its own query text. When Phase 7 adds
-  a covering index for the index-only scan, that query is the thing being tuned, and it is
-  in one file rather than buried in a query builder.
+- The redirect service writes with raw SQL and owns its own query text. Phase 7 measured
+  the covering index this anticipated and **did not build it** — it made no difference
+  outside the noise floor, and would have cost HOT updates on `click_count` if extended to
+  cover the link list. See
+  [database-optimization.md §17.1](../database-optimization.md#171-the-redirect-lookup-and-a-covering-index-that-was-not-worth-building).
+  The point about owning the query text stands; the specific optimisation it was pointing at
+  did not survive measurement.
 - Cache invalidation now crosses a process boundary: the API updates a link, and the
   redirect service's caches must hear about it. Phase 2 handles this with Redis pub/sub.
   In a single process it would have been a function call. This is the genuine cost of the
   split and it should be stated plainly.
-- **The latency benefit is asserted, not yet measured.** What has been measured so far is
-  the Phase 1 baseline for the redirect service itself. A like-for-like comparison against
-  the same endpoint served from the Nest app — process RSS, startup time, p99 under load —
-  belongs in Phase 7 and would turn this ADR's central claim into a number.
+
+## Measured in Phase 7 — two claims of three
+
+`bench/db/service-footprint.mjs`, full results in
+[database-optimization.md §17.16](../database-optimization.md#1716-redirect-in-nest-versus-standalone--settling-adr-0003).
+Median of 3 boots each.
+
+| service                              | time to healthy |         RSS |
+| ------------------------------------ | --------------: | ----------: |
+| `apps/redirect` (standalone Fastify) |      **557 ms** | **70.6 MB** |
+| `apps/api` (NestJS)                  |          957 ms |     97.1 MB |
+
+Nest boots **1.7× slower** and holds **1.4× the resident memory**. Both effects are real and
+reproducible, and both are more modest than this ADR's framing implied.
+
+Two things to be precise about. This compares the standalone redirect service against the
+_whole_ API — every controller, the QR renderer, the analytics module, Prisma's client. That
+is the right counterfactual for the decision actually taken, one service or two, and the wrong
+one for "what does Nest cost per request"; a Nest app with only a redirect route would land
+between these numbers and nothing measured says where.
+
+**The p99-under-load claim remains unmeasured.** It needs a redirect implemented in Nest to
+load-test against, and there isn't one. Writing a throwaway implementation and reporting its
+latency as the counterfactual would manufacture the number rather than measure it. Carried
+forward.
+
+What the measured numbers do support is the argument this ADR led with in its Decision
+section: the split is justified by **blast radius and scaling independence**, and the
+footprint numbers matter mainly because Phase 7's HPA work scales the redirect tier
+separately — 1.4× the memory per pod is a real constraint on how many fit on a node, and 1.7×
+the startup is a real constraint on how fast the tier recovers.

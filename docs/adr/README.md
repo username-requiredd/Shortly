@@ -30,6 +30,6 @@ Use [`0000-template.md`](0000-template.md) as the starting point.
 
 These are committed to in `PLAN.md` and will be written in the phase that produces them:
 
-| #    | Title                            | Phase |
+| #    | Title                        | Phase |
 | ---- | ---------------------------- | ----- |
 | 0009 | Auth rolled on argon2 + jose | —     |

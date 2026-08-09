@@ -121,9 +121,9 @@ export default function KeysPage() {
       </Panel>
 
       <p className="text-xs text-[var(--color-muted)]">
-        This page is not itself authenticated — there is no login yet (PLAN.md D11, ADR 0009),
-        and the whole deployment is single-user by D9. Anyone who can reach the API can mint a
-        key, so the API port must not be exposed.
+        This page is not itself authenticated — there is no login yet (PLAN.md D11, ADR 0009), and
+        the whole deployment is single-user by D9. Anyone who can reach the API can mint a key, so
+        the API port must not be exposed.
       </p>
     </div>
   );

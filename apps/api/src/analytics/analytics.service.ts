@@ -17,6 +17,15 @@ const BREAKDOWN_CACHE_SECONDS = 60;
 
 const DEFAULT_WINDOW_DAYS = 30;
 
+/**
+ * The trailing windows /me/stats is materialised for.
+ *
+ * Must match the default array in `refresh_workspace_windows()`; a window listed here but
+ * not refreshed by the aggregator simply never matches a snapshot and falls through to the
+ * live query, which is slow but not wrong.
+ */
+const STANDARD_WINDOW_DAYS = [1, 7, 30, 90];
+
 @Injectable()
 export class AnalyticsService {
   private readonly logger = new Logger(AnalyticsService.name);
@@ -251,8 +260,120 @@ export class AnalyticsService {
     return rows.map((row) => ({ bucket: row.bucket, uniques: Number(row.uniques) }));
   }
 
-  /** Aggregate across every link the caller owns. Anonymous today; see PLAN.md D9. */
-  async workspaceStats(
+  /**
+   * Aggregate across every link the caller owns. Anonymous today; see PLAN.md D9.
+   *
+   * Two paths. A request for one of the standard trailing windows is answered from the
+   * snapshot tables the aggregator maintains — eleven rows, no aggregation. Anything else
+   * falls back to aggregating click_rollups_link_daily live.
+   *
+   * The fallback is slow, not wrong, and it is still a rollup read: Phase 5 established that
+   * reaching for raw click_events to answer a UI query is a bug, and that remains true of
+   * the slow path. See the §17.14 section of docs/database-optimization.md for both numbers.
+   */
+  async workspaceStats(range: AnalyticsRange): Promise<{
+    totalClicks: number;
+    activeLinks: number;
+    topLinks: unknown[];
+    source: 'snapshot' | 'live';
+    /**
+     * Age of these particular numbers, which is not the age of the pipeline.
+     *
+     * The snapshot is recomputed every few minutes while the aggregator flushes every two
+     * seconds, so reporting the pipeline's freshness here would understate the staleness of
+     * the workspace totals by two orders of magnitude — the endpoint would claim to be two
+     * seconds old while serving numbers computed five minutes ago. The live path has no
+     * such gap and defers to the pipeline figure by returning null.
+     */
+    dataFreshnessSeconds: number | null;
+  }> {
+    const snapshot = await this.workspaceStatsFromSnapshot(range);
+    if (snapshot !== null) return snapshot;
+
+    const live = await this.workspaceStatsLive(range);
+    return { ...live, source: 'live', dataFreshnessSeconds: null };
+  }
+
+  /**
+   * The materialised path.
+   *
+   * Returns null — rather than stale numbers — when there is no snapshot for this window, or
+   * when the snapshot describes a window that is not the one being asked about. The second
+   * case is the one that matters: if the aggregator stopped yesterday, the 30-day snapshot
+   * still exists and still looks plausible, but it covers the 30 days ending yesterday. The
+   * `to_day` check is what turns that from a silent wrong answer into a slow correct one.
+   */
+  private async workspaceStatsFromSnapshot(range: AnalyticsRange): Promise<{
+    totalClicks: number;
+    activeLinks: number;
+    topLinks: unknown[];
+    source: 'snapshot';
+    dataFreshnessSeconds: number;
+  } | null> {
+    const windowDays = this.standardWindowDays(range);
+    if (windowDays === null) return null;
+
+    const includeBots = range.includeBots === true;
+
+    const [scalars] = await this.prisma.$queryRaw<
+      { total_clicks: bigint; active_links: bigint; covers: boolean; age_seconds: number }[]
+    >`
+      SELECT total_clicks, active_links,
+             (to_day = current_date AND from_day = current_date - ${windowDays}::integer) AS covers,
+             -- Computed in the database rather than from the client clock: the API container
+             -- and Postgres do not necessarily agree on the time, and a negative freshness
+             -- is a confusing way to learn that.
+             extract(epoch FROM (now() - computed_at))::double precision AS age_seconds
+      FROM click_rollups_workspace_window
+      WHERE window_days = ${windowDays}::smallint AND include_bots = ${includeBots}
+    `;
+
+    if (scalars === undefined || !scalars.covers) return null;
+
+    const topLinks = await this.prisma.$queryRaw<
+      { link_id: string; short_code: string; clicks: bigint }[]
+    >`
+      SELECT t.link_id, l.short_code, t.clicks
+      FROM click_rollups_workspace_top_links t
+      JOIN links l ON l.id = t.link_id AND l.deleted_at IS NULL
+      WHERE t.window_days = ${windowDays}::smallint AND t.include_bots = ${includeBots}
+      ORDER BY t.rank
+    `;
+
+    return {
+      totalClicks: Number(scalars.total_clicks),
+      activeLinks: Number(scalars.active_links),
+      topLinks: topLinks.map((row) => ({
+        linkId: row.link_id,
+        shortCode: row.short_code,
+        clicks: Number(row.clicks),
+      })),
+      source: 'snapshot',
+      dataFreshnessSeconds: Math.max(0, Math.round(scalars.age_seconds)),
+    };
+  }
+
+  /**
+   * Map a requested range onto a materialised window, or null if it does not match one.
+   *
+   * The comparison is in whole days against `current_date`, because the rollups are
+   * day-grained and the queries already truncate `from`/`to` to dates — so "the last 30
+   * days" is a stable key for a whole day rather than a moving target that would never
+   * match a snapshot taken a minute ago.
+   */
+  private standardWindowDays(range: AnalyticsRange): number | null {
+    const { from, to } = this.window(range);
+    const day = (d: Date): number => Math.floor(d.getTime() / 86_400_000);
+
+    // `to` must be today. A historical window is a different question and is not materialised.
+    if (day(to) !== day(new Date())) return null;
+
+    const span = day(to) - day(from);
+    return STANDARD_WINDOW_DAYS.includes(span) ? span : null;
+  }
+
+  /** The live aggregation. Correct for any window, and the reason §17.14 exists. */
+  private async workspaceStatsLive(
     range: AnalyticsRange,
   ): Promise<{ totalClicks: number; activeLinks: number; topLinks: unknown[] }> {
     const { from, to } = this.window(range);

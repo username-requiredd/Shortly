@@ -74,7 +74,10 @@ export default function LinkDetailPage({ params }: { params: Promise<{ id: strin
           value={stats.data === undefined ? '—' : compact(stats.data.uniqueVisitors)}
           hint="HyperLogLog, ±0.81%"
         />
-        <Stat label="Days with traffic" value={stats.data === undefined ? '—' : String(stats.data.days)} />
+        <Stat
+          label="Days with traffic"
+          value={stats.data === undefined ? '—' : String(stats.data.days)}
+        />
         <LiveTicker linkId={id} />
       </div>
 
@@ -119,7 +122,11 @@ export default function LinkDetailPage({ params }: { params: Promise<{ id: strin
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Panel title="Countries">
-          {countries.data === undefined ? <Empty>—</Empty> : <Breakdown rows={countries.data.data} />}
+          {countries.data === undefined ? (
+            <Empty>—</Empty>
+          ) : (
+            <Breakdown rows={countries.data.data} />
+          )}
         </Panel>
         <Panel title="Devices">
           {devices.data === undefined ? <Empty>—</Empty> : <Breakdown rows={devices.data.data} />}
@@ -137,8 +144,8 @@ export default function LinkDetailPage({ params }: { params: Promise<{ id: strin
         <QrPanel linkId={id} />
         <Panel title="Export">
           <p className="text-sm text-[var(--color-muted)]">
-            Streamed from the rollups, not buffered — a busy link over a long window is tens
-            of thousands of rows.
+            Streamed from the rollups, not buffered — a busy link over a long window is tens of
+            thousands of rows.
           </p>
           <a
             href={api.exportCsvUrl(id)}

@@ -17,7 +17,7 @@ ADR records why that was right and why the apparently-safer choice is not.
 ## What a slow KDF is actually for
 
 Argon2 is deliberately expensive — tens of milliseconds and megabytes of memory per
-verification. That cost buys exactly one thing: it makes *guessing* expensive when the
+verification. That cost buys exactly one thing: it makes _guessing_ expensive when the
 secret is guessable.
 
 A human password carries perhaps 30 bits of entropy, and the candidates are not uniformly

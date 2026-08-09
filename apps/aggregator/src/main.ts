@@ -59,7 +59,13 @@ async function bootstrap(): Promise<void> {
     retentionRuns: 0,
     partitionsDropped: 0,
     lastRetentionAt: null as string | null,
+    windowRefreshes: 0,
+    windowsRefreshed: 0,
+    lastWindowRefreshMs: 0,
+    lastWindowRefreshAt: null as string | null,
   };
+
+  let refreshingWindows = false;
 
   // Every HLL key touched since the last snapshot, so snapshotting does not have to scan
   // Redis for keys it might care about.
@@ -164,6 +170,38 @@ async function bootstrap(): Promise<void> {
   }, env.AGGREGATOR_SNAPSHOT_INTERVAL_MS);
   snapshotTimer.unref();
 
+  /**
+   * Recompute the materialised /me/stats windows.
+   *
+   * Runs on its own timer rather than at the end of a flush: a flush happens every two
+   * seconds and this is far too expensive for that cadence, and tying them together would
+   * make the aggregator's write latency depend on the size of the 90-day window.
+   *
+   * A failure here is not fatal and is not retried immediately. The API checks that a
+   * snapshot covers the window it is being used for and falls back to the live query when it
+   * does not, so a refresh that fails degrades /me/stats to slow rather than to wrong.
+   */
+  const refreshWindows = async (): Promise<void> => {
+    if (refreshingWindows) return;
+    refreshingWindows = true;
+
+    const startedAt = Date.now();
+    try {
+      const result = await pool.query<{ refresh_workspace_windows: number }>(
+        'SELECT refresh_workspace_windows()',
+      );
+      stats.windowRefreshes += 1;
+      stats.lastWindowRefreshMs = Date.now() - startedAt;
+      stats.lastWindowRefreshAt = new Date().toISOString();
+      stats.windowsRefreshed = result.rows[0]?.refresh_workspace_windows ?? 0;
+    } catch (error) {
+      stats.errors += 1;
+      warn(`workspace window refresh failed: ${describe(error)}`);
+    } finally {
+      refreshingWindows = false;
+    }
+  };
+
   const runRetention = async (): Promise<void> => {
     if (!env.RETENTION_ENABLED) return;
 
@@ -187,6 +225,15 @@ async function bootstrap(): Promise<void> {
       warn(`retention pass failed: ${describe(error)}`);
     }
   };
+
+  // Once at startup so the snapshot exists before the first request, then on the interval.
+  // Without the eager pass /me/stats serves the slow path for the first thirty seconds after
+  // every deploy, which is exactly when someone is most likely to be looking at it.
+  void refreshWindows();
+  const windowTimer = setInterval(() => {
+    void refreshWindows();
+  }, env.AGGREGATOR_WINDOW_REFRESH_INTERVAL_MS);
+  windowTimer.unref();
 
   // Once at startup, then on the interval. Starting up is when a long-stopped deployment
   // has the most to prune, and waiting six hours to discover the job is broken is worse

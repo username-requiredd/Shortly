@@ -53,7 +53,35 @@ cursor. With v4 that would need `(created_at, id)` and a two-part cursor.
   database sequence are worth it.
 - The `uuidv7()` function is load-bearing and hand-written, so it is verified rather than
   trusted: version nibble `7`, RFC 9562 variant bits, monotonic across milliseconds.
-- **This decision is currently justified by theory, not by measurement in this repo.** The
-  argument is standard and well-supported, but no v4-vs-v7 insert benchmark has been run
-  here yet. That belongs in `docs/database-optimization.md` in Phase 7, once there are 50M
-  rows to make the difference visible, and this ADR should be updated with the number.
+
+## Measured in Phase 7 — the decision holds, one of its arguments does not
+
+`bench/db/insert-throughput.mjs`, full results in
+[database-optimization.md §17.15](../database-optimization.md#1715-uuidv7-versus-uuidv4--settling-adr-0002).
+Identical table, identical `COPY` path; the only variable is the key.
+
+|      rows |  v7 pkey |  v4 pkey | v4/v7 size | v7 leaf density | v4 leaf density | v7 rows/sec | v4 rows/sec |
+| --------: | -------: | -------: | ---------: | --------------: | --------------: | ----------: | ----------: |
+|   200,000 | 6,184 kB | 8,256 kB |      1.34× |           90.0% |           67.5% |      28,123 |      32,150 |
+| 1,000,000 |    30 MB |    37 MB |      1.24× |           90.0% |           72.8% |      28,417 |      28,717 |
+| 4,000,000 |   120 MB |   150 MB |      1.25× |           90.0% |           72.1% |      31,790 |      27,967 |
+
+**The space argument is confirmed and the throughput argument is not.**
+
+Leaf density — 90.0% against 67.5–72.8%, stable across a 20× range of scales — is the
+page-split mechanism measured directly rather than inferred. It yields a consistently ~1.25×
+smaller primary key and ~8% less WAL per row.
+
+Insert throughput shows **no measurable difference**: v4 was faster at 200k rows, v7 at 4M,
+and every gap is inside the run-to-run spread. This ADR should not have led with throughput.
+
+The reason is worth keeping rather than quietly dropping: the throughput penalty for random
+keys appears when the index stops fitting in cache and page splits start costing physical
+I/O. At 4M rows the primary key is 120–150 MB against 2 GB of `shared_buffers`, so there is
+no I/O to pay. Demonstrating it needs an index well past 2 GB — roughly 68M rows per variant —
+which was not run. WAL volume is the scale-independent stand-in, and it does show the
+difference at every scale tested.
+
+**The decision stands.** A 1.25× smaller index on a 50M-row table, plus the ordering property
+that removes the composite cursor, is enough on its own. It just is not the "significantly
+faster inserts" this ADR originally implied.

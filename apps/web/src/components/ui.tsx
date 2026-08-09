@@ -27,9 +27,7 @@ export function Stat({ label, value, hint }: { label: string; value: string; hin
     <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
       <div className="text-xs uppercase tracking-wide text-[var(--color-muted)]">{label}</div>
       <div className="tabular mt-1 text-2xl font-semibold">{value}</div>
-      {hint !== undefined && (
-        <div className="mt-1 text-xs text-[var(--color-muted)]">{hint}</div>
-      )}
+      {hint !== undefined && <div className="mt-1 text-xs text-[var(--color-muted)]">{hint}</div>}
     </div>
   );
 }

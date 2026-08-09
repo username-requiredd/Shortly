@@ -143,7 +143,7 @@ generator is close to a worst case for bucketing.
 A Next.js 15 dashboard on the App Router: link list with search and tag filters, per-link
 detail with a Recharts time series, breakdowns, and a geo choropleth projected with `d3-geo`
 into plain SVG. The live click counter polls every three seconds rather than using SSE —
-clicks arrive through Kafka and a two-second aggregator flush, so the server never *knows*
+clicks arrive through Kafka and a two-second aggregator flush, so the server never _knows_
 a click became visible, and an SSE endpoint would be a poll with extra connection state and
 a reconnect path to get wrong.
 
@@ -171,8 +171,7 @@ request and buys nothing. Argon2 stays where it belongs, on passwords. Keys make
 rate-limit tiers real for the first time — anonymous 10/hour, FREE 100/day, PRO 10,000/day,
 attributed to the key instead of the address.
 
-> **The key management page is not itself authenticated.** There is no login yet (D11, ADR
-> 0009) and the deployment is single-user by D9, so anyone who can reach the API can mint a
+> **The key management page is not itself authenticated.** There is no login yet (D11, ADR 0009) and the deployment is single-user by D9, so anyone who can reach the API can mint a
 > key. Do not expose the API port.
 
 A Playwright e2e proves the whole thing is connected: create a link in the dashboard, hit

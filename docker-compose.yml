@@ -72,6 +72,55 @@ services:
       retries: 20
       start_period: 10s
 
+  # Transaction-mode connection pooling, added in Phase 7 after the §17.7 pool sweep measured
+  # what happens when the application's pool size goes past what the database can usefully
+  # run at once. See docs/database-optimization.md.
+  #
+  # Transaction mode, not session mode. Session mode hands a backend to a client for the
+  # whole connection and multiplexes nothing, which for our access pattern — short
+  # autocommit statements from several services — would add a hop and buy nothing.
+  #
+  # The cost of transaction mode is that server-side prepared statements cannot survive
+  # between transactions, because the next transaction may land on a different backend. That
+  # is the trap §17.10 measures rather than merely describes: Prisma prepares by default, and
+  # a Prisma client pointed at PgBouncer without `pgbouncer=true` fails intermittently under
+  # concurrency with "prepared statement s0 already exists" — intermittently, because it
+  # depends on which backend the pooler happens to hand out.
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p2
+    container_name: shortly-pgbouncer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: '5432'
+      DB_USER: ${POSTGRES_USER:-shortly}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-shortly_local_dev}
+      DB_NAME: ${POSTGRES_DB:-shortly}
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      # The number that matters. 200 clients may connect; at most 25 backends exist. This is
+      # the whole point of the component: it decouples "how many connections the application
+      # thinks it has" from "how many queries the database runs at once".
+      MAX_CLIENT_CONN: '200'
+      DEFAULT_POOL_SIZE: '25'
+      MIN_POOL_SIZE: '5'
+      RESERVE_POOL_SIZE: '5'
+      # Required for transaction mode: without it PgBouncer refuses to run when a client
+      # issues a protocol-level prepared statement, rather than silently misbehaving.
+      MAX_PREPARED_STATEMENTS: '0'
+      ADMIN_USERS: ${POSTGRES_USER:-shortly}
+    ports:
+      - '${PGBOUNCER_PORT:-6432}:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -p 5432 -U ${POSTGRES_USER:-shortly}']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
   redis:
     # redis-stack-server rather than plain redis: it bundles RedisBloom, which the
     # Phase 2 existence pre-check (BF.EXISTS) depends on.

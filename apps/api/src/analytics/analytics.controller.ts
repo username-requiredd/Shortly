@@ -114,11 +114,19 @@ export class WorkspaceController {
    */
   @Get('stats')
   async stats(@Query(new ZodValidationPipe(analyticsRangeSchema)) query: AnalyticsRange) {
-    const [stats, dataFreshnessSeconds] = await Promise.all([
+    const [stats, pipelineFreshness] = await Promise.all([
       this.analytics.workspaceStats(query),
       this.analytics.dataFreshnessSeconds(),
     ]);
 
-    return { ...stats, dataFreshnessSeconds };
+    const { dataFreshnessSeconds, ...rest } = stats;
+
+    return {
+      ...rest,
+      // The snapshot path knows how old its own numbers are and that figure wins. Falling
+      // back to the pipeline's freshness here would report the age of the last aggregator
+      // flush — seconds — for totals that are minutes old.
+      dataFreshnessSeconds: dataFreshnessSeconds ?? pipelineFreshness,
+    };
   }
 }

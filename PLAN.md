@@ -4,7 +4,13 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 6 complete. Next up: Phase 7 — scale + observability.
+**Status:** Phase 7a (database optimization) complete. Next up: Phase 7b — observability, then
+7c — Kubernetes, then 7d — load tests and docs.
+
+Phase 7 was split into four slices at the start of the 7a session: it carries ~15 top-level
+items, a 17-item §17 checklist, a 4-item §19 checklist and three documents, which is not one
+session's work. 7b is sequenced before 7c because both HPAs need custom metrics that do not
+exist until the Prometheus work lands.
 
 ---
 
@@ -466,15 +472,15 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 
 **Verified:**
 
-| Check                    | Result                                                                        |
-| ------------------------ | ------------------------------------------------------------------------------- |
-| Tests                    | 257 pass (93 core, 42 cache, 27 api, 27 redirect, 27 ingest, 26 aggregator, 15 events) + 3 e2e |
-| e2e                      | create link → hit redirect → **click visible in the dashboard in ~40 s**       |
-| QR decodes               | rendered PNG reads back to the exact short URL at every EC level               |
-| QR caching               | first request `x-qr-cache: miss`, second `hit`; ETag 304 for strong, weak and `*` |
-| Logo forces H            | `?logo=true&ecLevel=L` responds `x-qr-error-correction: H`                     |
-| Rate-limit tiers         | anonymous **10**, FREE key **100**, PRO key **10,000** — Phase 3's inert scopes now live |
-| API keys                 | minted once, sha256-stored, revocable; raw value never retrievable             |
+| Check            | Result                                                                                         |
+| ---------------- | ---------------------------------------------------------------------------------------------- |
+| Tests            | 257 pass (93 core, 42 cache, 27 api, 27 redirect, 27 ingest, 26 aggregator, 15 events) + 3 e2e |
+| e2e              | create link → hit redirect → **click visible in the dashboard in ~40 s**                       |
+| QR decodes       | rendered PNG reads back to the exact short URL at every EC level                               |
+| QR caching       | first request `x-qr-cache: miss`, second `hit`; ETag 304 for strong, weak and `*`              |
+| Logo forces H    | `?logo=true&ecLevel=L` responds `x-qr-error-correction: H`                                     |
+| Rate-limit tiers | anonymous **10**, FREE key **100**, PRO key **10,000** — Phase 3's inert scopes now live       |
+| API keys         | minted once, sha256-stored, revocable; raw value never retrievable                             |
 
 **Deviations and caveats:**
 
@@ -485,14 +491,14 @@ endpoints inside 200 ms p95, `/me/stats` is not.
   sequence; [ADR 0011](docs/adr/0011-id-allocation-moves-to-postgres.md).
 - **API keys are hashed with sha256, not argon2, and that is deliberate.** D11 chose argon2
   for passwords and it stays there. A 190-bit random key has no candidate list to enumerate,
-  so a slow KDF would add ~50–100 ms to *every* authenticated request and buy nothing.
+  so a slow KDF would add ~50–100 ms to _every_ authenticated request and buy nothing.
   [ADR 0010](docs/adr/0010-sha256-for-api-keys-not-argon2.md).
 - **The API key management page is not itself authenticated.** There is no login (D11/ADR
   0009 remain unscheduled) and D9 makes this single-user, so anyone who can reach the API
   can mint a key. Stated in the UI and the README rather than hidden behind a shared secret
   that would look like security without being any.
 - **Ticker polls at 3 s rather than using SSE.** Clicks arrive through Kafka and a 2 s
-  aggregator flush, so the server never *knows* a click became visible — an SSE endpoint
+  aggregator flush, so the server never _knows_ a click became visible — an SSE endpoint
   would be a poll with extra connection state and a reconnect path to get wrong.
 - **Bulk import loops the single-link endpoint client-side.** A server-side bulk route would
   be a second way to create a link that has to stay identical to the first. Fine for tens of
@@ -511,8 +517,17 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 
 ## Phase 7 — Scale + observability
 
-- [ ] PgBouncer transaction mode; Prisma `?pgbouncer=true&connection_limit=1`, prepared statements disabled
-- [ ] Read replica routing via explicit helper (two pools, no magic)
+Split into 7a (database), 7b (observability), 7c (Kubernetes), 7d (load tests + docs).
+
+### Phase 7a — database optimization ✅
+
+- [x] PgBouncer transaction mode; Prisma `?pgbouncer=true&connection_limit=1`, prepared statements disabled
+- [x] `docs/database-optimization.md` — see §17 checklist below
+- [x] **Carried from Phase 5:** `/me/stats` under 200 ms — **4 ms p50, 10.4 ms p95**
+- [ ] Read replica routing via explicit helper (two pools, no magic) — **not done**, see 7a deviations
+
+### Phase 7b–7d — remaining
+
 - [ ] `kind` cluster; deployments/services/HPAs/PDBs/configmaps/ingress **actually applied**
 - [ ] Redirect HPA on RPS (custom metric), ingest HPA on consumer lag
 - [ ] `preStop` + `terminationGracePeriodSeconds` long enough to drain the buffer
@@ -522,30 +537,88 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 - [ ] Sampled redirect logging (logging every redirect at 5k RPS is its own outage)
 - [ ] Grafana dashboards committed as JSON: "hot path" + "pipeline"
 - [ ] Alerts: hit ratio < 90%, lag > 10k, p99 > 50 ms, DLQ non-empty, drops > 0
-- [ ] `docs/database-optimization.md` — see §17 checklist below
 - [ ] 1→N pod scaling curve **+ bottleneck analysis**
 - [ ] `docs/RUNBOOK.md`, `docs/threat-model.md`
 - [ ] README rewritten: lead with the numbers, Mermaid diagram, Grafana + trace screenshots
 
-### §17 database-optimization checklist
+### §17 database-optimization checklist — 17 of 17, with two half-answers
 
-- [ ] Redirect lookup: `EXPLAIN (ANALYZE, BUFFERS)`, prove index-only scan with a covering index, before/after timing
-- [ ] Partition pruning: with and without the partition key in the predicate (show the failure mode)
-- [ ] BRIN vs btree on `occurred_at`: `pg_relation_size` comparison + range-scan timing
-- [ ] Rollups vs raw aggregation: same query both ways (expect 2–3 orders of magnitude)
-- [ ] Keyset vs OFFSET: page 1 vs page 5,000 (show the cliff)
-- [ ] N+1 elimination: naive loop measured, then lateral join — both kept in `bench/`
-- [ ] Connection pool sweep 5/10/25/50/100: throughput + p99, explain why PgBouncer fixes it
-- [ ] Bulk insert: COPY vs multi-row INSERT vs row-by-row, rows/sec each
-- [ ] **HOT updates + fillfactor on `links.click_count`** — the one hot-updated column; any covering index kills HOT and bloats the table
-- [ ] **PgBouncer prepared-statement trap, measured** — throughput with/without, two rows
-- [ ] **`work_mem` and sort spill** — plan going from external merge sort to in-memory quicksort
-- [ ] **Indexes deliberately not created, and why** — every index taxes writes
-- [ ] `pg_stat_statements` top-N evidence (not just hand-picked EXPLAINs)
-- [ ] **Carried from Phase 5:** `/me/stats` under 200 ms — a top-N and active-link count materialised per standard window
-- [ ] **UUIDv7 vs UUIDv4 insert throughput** — settles ADR 0002, which currently argues from theory
-- [ ] **Redirect-in-Nest vs standalone** (RSS, startup, p99 under load) — settles ADR 0003's central claim
-- [ ] Autovacuum on the append-only partitioned table — _three sentences on freeze thresholds, not a session_
+All results in `docs/database-optimization.md`; every number regenerable from `bench/db/`.
+
+- [x] Redirect lookup — index-only scan proved, **covering index rejected**: effect inside the noise floor
+- [x] Partition pruning — 545 ms pruned vs 18,848 ms via `date_trunc`, **35×**
+- [x] BRIN vs btree — btree 2.4× faster and **505× larger**; planner picks the pkey instead
+- [x] Rollups vs raw — 2.4 ms vs 8,664 ms; the ratio is cache-state dependent, not a constant
+- [x] Keyset vs OFFSET — 0.698 ms flat vs 19.6 ms at page 5,000
+- [x] N+1 vs lateral — 42.9 → 1.441 ms, **29.8×**, same rows asserted
+- [x] Pool sweep — peak at 25; p99 16.5× worse at 100; PgBouncer wins only from 50 up
+- [x] Bulk insert — COPY 81× over row-by-row, only 1.26× over batched INSERT
+- [x] HOT + fillfactor — 55.8% → **100%** with fillfactor 85, → **0%** with `click_count` indexed
+- [x] PgBouncer prepared-statement trap — **reproduced**, 32 of 100 failed
+- [x] `work_mem` — external merge → quicksort, worth **1.2×**, not an order of magnitude
+- [x] Indexes deliberately not created — five, each with the write cost that justifies it
+- [x] `pg_stat_statements` top-N — 80.44% buffer hit ratio; caveated as benchmark traffic
+- [x] **Carried from Phase 5:** `/me/stats` — **1,790 ms → 4 ms p50**, target met
+- [x] UUIDv7 vs UUIDv4 — ADR 0002 **half-refuted**: space confirmed, throughput not reproducible
+- [x] Redirect-in-Nest vs standalone — 1.7× startup, 1.4× RSS; **p99 claim still unsettled**
+- [x] Autovacuum on the append-only table — freeze thresholds, and the never-vacuumed
+      visibility map that makes §17.2's "index-only" scan do 121,925 heap fetches
+
+**Phase 7a DoD:** `docs/database-optimization.md` complete with real `EXPLAIN ANALYZE` output.
+**Met.** Grafana screenshots and kind pods belong to 7b/7c.
+
+**Verified:**
+
+| Check                | Result                                                               |
+| -------------------- | -------------------------------------------------------------------- |
+| Tests                | 257 pass, unchanged                                                  |
+| §17 checklist        | 17 of 17, two with explicitly partial answers                        |
+| `/me/stats`          | 1,790 ms → **4 ms p50 / 10.4 ms p95**                                |
+| Analytics endpoints  | **7 of 7** inside 200 ms p95 (Phase 5 managed 6 of 7)                |
+| Snapshot correctness | 12,699,986 clicks agreed by three independently maintained relations |
+| Aggregator refresh   | 6 passes, 8 windows each, ~13.1 s per pass, 0 errors                 |
+| PgBouncer trap       | reproduced — 32 of 100 named statements failed                       |
+| Migration            | `20260809120000_workspace_window_snapshots` applied cleanly          |
+
+**Deviations and caveats:**
+
+- **Six measurements were wrong on their first run.** A covering index survived between runs
+  of its own script and was reported as the baseline; a row labelled "BRIN" was answered by
+  the primary key; `SET enable_seqscan = off` landed on a different pooled connection than
+  the query it was meant to constrain; the HOT test updated every row at once, making HOT
+  impossible in all three configurations and reading as evidence that fillfactor does nothing;
+  the sort-spill test used a `LIMIT`, which becomes a 25 kB top-N heapsort that fits at every
+  setting; and the service-footprint test health-checked a _container_ while the process it
+  claimed to measure had already failed to bind and exited, reporting a 10 ms startup and
+  0 MB RSS. Each script now asserts the thing that was silently false, and each assertion is
+  commented with the wrong number it would have produced.
+- **Docker image builds are broken for every service, not just `web`.** `pnpm install` inside
+  the build fails with `getaddrinfo EAI_AGAIN registry.npmjs.org`. Phase 6 recorded this for
+  `web` and called it an environment fault; it is worse than recorded, because it blocks `api`
+  and `aggregator` too. The 7a measurements were taken with those two services **running on
+  the host** against containerised infra. **`docker compose up` from a clean clone does not
+  currently produce a working stack**, and that is the largest open problem going into 7b.
+- **Read-replica routing was not built.** It was listed under Phase 7 generally rather than
+  §17, and it needs a replica in compose plus a routing helper — closer to 7c's infrastructure
+  work than to a measurement. Carried.
+- **`fillfactor = 85` on `links` is argued for by §17.9 and not applied.** The aggregator's
+  update path is what benefits, and that path is next touched in 7b.
+- **Host Node is still v20.20.2**, against `engines: >=22`. Flagged in Phase 0 as "must be
+  resolved before Phase 2 benchmarking" and still not resolved. It matters little for
+  Postgres-bound work but it is part of the benchmark record, and it is now recorded in the
+  document header rather than left implicit.
+- **The `bench/db` scripts talk to Postgres over the published host port**, relaxing D12.
+  Deliberate and stated in the document: D12 exists for k6 latency runs, and where the port
+  proxy is large enough to change a conclusion — §17.1, where it is most of the measurement —
+  the section says so.
+- **`pg_stat_statements` describes the benchmark session, not production.** Its statistics
+  were reset the morning of the run, so the top entries are `COPY insert_bench_target` and
+  temporary index builds. Stated in the document rather than dressed up. The one genuinely
+  informative row is the redirect resolve at 564,402 calls × 0.122 ms — sixth by total time,
+  absent from the mean-time ranking, which is exactly §17.6's N+1 signature.
+- **No partition has ever been autovacuumed**, so the visibility map is empty and §17.2's
+  index-only scan performs 121,925 heap fetches. The §17.2 and §17.3 timings therefore
+  understate what a maintained table would do.
 
 ### §19 load-test checklist
 
@@ -554,7 +627,8 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 - [ ] k6 thresholds as pass/fail, wired to a nightly CI job
 - [ ] BENCHMARKS.md: results per scenario with hardware, git SHA, date, methodology
 
-**DoD:** `docs/database-optimization.md` complete with real `EXPLAIN ANALYZE` output; Grafana screenshots in README; kind pods running.
+**Phase 7 DoD (all slices):** `docs/database-optimization.md` complete with real
+`EXPLAIN ANALYZE` output ✅; Grafana screenshots in README (7b); kind pods running (7c).
 
 ## Phase 8 — Stretch (only if 0–7 are genuinely done)
 
@@ -566,28 +640,29 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 
 ## ADR index
 
-| #    | Title                                               | Phase |
-| ---- | --------------------------------------------------- | ----- |
-| 0001 | Shortcode strategy: counter + obfuscation           | 1     |
-| 0002 | UUIDv7 over UUIDv4                                  | 1     |
-| 0003 | Separate redirect service from the API              | 1     |
-| 0004 | 302 not 301                                         | 1     |
-| 0005 | Fail-open cache policy                              | 2     |
-| 0006 | Token bucket vs sliding window                      | 3     |
-| 0007 | Kafka (Redpanda) over RabbitMQ                      | 4     |
-| 0008 | Postgres rollups over ClickHouse                    | 5     |
-| 0009 | Auth: rolled on argon2 + jose, not Lucia or Auth.js | —     |
-| 0010 | sha256 for API keys, not argon2                      | 6     |
-| 0011 | Id allocation moves to a Postgres sequence           | 6     |
+| #    | Title                                               | Phase          |
+| ---- | --------------------------------------------------- | -------------- |
+| 0001 | Shortcode strategy: counter + obfuscation           | 1              |
+| 0002 | UUIDv7 over UUIDv4                                  | 1, measured 7a |
+| 0003 | Separate redirect service from the API              | 1, measured 7a |
+| 0004 | 302 not 301                                         | 1              |
+| 0005 | Fail-open cache policy                              | 2              |
+| 0006 | Token bucket vs sliding window                      | 3              |
+| 0007 | Kafka (Redpanda) over RabbitMQ                      | 4              |
+| 0008 | Postgres rollups over ClickHouse                    | 5              |
+| 0009 | Auth: rolled on argon2 + jose, not Lucia or Auth.js | —              |
+| 0010 | sha256 for API keys, not argon2                     | 6              |
+| 0011 | Id allocation moves to a Postgres sequence          | 6              |
 
 ## Risk register
 
-| Risk                                          | Mitigation                                                                                    |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| 5k RPS unreachable with k6 co-resident        | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint |
-| Thermal throttling skews latency              | 3 runs, warmup discarded, median + spread, quiet machine                                      |
-| 7.6 GB VM too small for 50M rows              | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                      |
-| Scaling curve flattens at 2 pods              | Reframed as bottleneck analysis — a better artifact anyway                                    |
-| Phase 6 polish eats Phase 7                   | Explicit guardrail: clean and dense is the bar                                                |
-| MaxMind key unavailable (O2)                  | Checked-in test mmdb + bring-your-own-key docs                                                |
-| Docker Desktop port-proxy corrupts benchmarks | D12: k6 containerised on the compose network                                                  |
+| Risk                                            | Mitigation                                                                                                                 |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| 5k RPS unreachable with k6 co-resident          | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint                              |
+| Thermal throttling skews latency                | 3 runs, warmup discarded, median + spread, quiet machine                                                                   |
+| 7.6 GB VM too small for 50M rows                | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                                                   |
+| Scaling curve flattens at 2 pods                | Reframed as bottleneck analysis — a better artifact anyway                                                                 |
+| Phase 6 polish eats Phase 7                     | Explicit guardrail: clean and dense is the bar                                                                             |
+| MaxMind key unavailable (O2)                    | Checked-in test mmdb + bring-your-own-key docs                                                                             |
+| Docker Desktop port-proxy corrupts benchmarks   | D12: k6 containerised on the compose network                                                                               |
+| **Docker build DNS failure blocks every image** | **Unmitigated.** Blocks `docker compose up` from a clean clone. Must be solved in 7b before k8s images can be built at all |
