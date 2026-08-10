@@ -24,6 +24,13 @@ the original guess is a checklist that was not really run.
 
 Two caveats that apply to everything below.
 
+**These measurements were taken with `api` and `aggregator` running on the host**, not in
+containers, because at the time the image builds were believed to be broken. They were not —
+a transient registry failure was misdiagnosed as a permanent one, and Phase 7b established
+that all five images build. The Postgres-side numbers are unaffected (the database was
+containerised throughout, and it is where the work happens); the §17.16 startup and RSS
+figures are host-process measurements and are labelled as such.
+
 **Node is v20.20.2, not the v22 that `.nvmrc` and `engines` pin.** This was flagged as a
 Phase 0 deviation to resolve "before Phase 2 benchmarking" and has still not been resolved.
 For this document it matters little — the work being measured is in Postgres, and the client

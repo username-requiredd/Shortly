@@ -23,7 +23,10 @@ COPY packages/events/package.json packages/events/
 # @shortly/db's postinstall runs `prisma generate`, which needs the schema present.
 COPY packages/db/prisma packages/db/prisma
 
-RUN pnpm install --frozen-lockfile
+# pnpm's store in a BuildKit cache mount, so a retry after a transient registry failure
+# reuses what is already on disk. See apps/api/Dockerfile and .npmrc for the full note.
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+  pnpm install --frozen-lockfile --store-dir /pnpm/store
 
 COPY tsconfig.base.json ./
 COPY packages/cache packages/cache

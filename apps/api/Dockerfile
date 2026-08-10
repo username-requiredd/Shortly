@@ -16,7 +16,17 @@ COPY packages/db/package.json packages/db/
 COPY packages/events/package.json packages/events/
 COPY packages/db/prisma packages/db/prisma
 
-RUN pnpm install --frozen-lockfile
+# The pnpm content-addressable store lives in a BuildKit cache mount rather than in the
+# layer, so a rebuild — or a retry after a transient registry failure — reuses packages
+# already on disk instead of re-fetching them. Combined with the fetch-retry settings in
+# .npmrc, this is what stops a single DNS blip being read as "the image does not build";
+# see the note in .npmrc for the two phases that got that diagnosis wrong.
+#
+# The store being on a different filesystem from /repo means pnpm copies where it would
+# otherwise hardlink. That costs some build time and image size, and it buys a build that
+# does not need the network twice.
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+  pnpm install --frozen-lockfile --store-dir /pnpm/store
 
 COPY tsconfig.base.json ./
 COPY packages/cache packages/cache

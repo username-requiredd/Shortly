@@ -16,7 +16,10 @@ COPY packages/db/package.json packages/db/
 COPY packages/events/package.json packages/events/
 COPY packages/db/prisma packages/db/prisma
 
-RUN pnpm install --frozen-lockfile
+# pnpm's store in a BuildKit cache mount, so a retry after a transient registry failure
+# reuses what is already on disk. See apps/api/Dockerfile and .npmrc for the full note.
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+  pnpm install --frozen-lockfile --store-dir /pnpm/store
 
 COPY tsconfig.base.json ./
 COPY packages/events packages/events

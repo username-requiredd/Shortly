@@ -4,8 +4,9 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 7a (database optimization) complete. Next up: Phase 7b — observability, then
-7c — Kubernetes, then 7d — load tests and docs.
+**Status:** Phase 7a (database optimization) complete, and the container builds that 7c
+depends on are unblocked. Next up: the observability half of 7b — OTel, Prometheus, Grafana,
+alerts — then 7c — Kubernetes, then 7d — load tests and docs.
 
 Phase 7 was split into four slices at the start of the 7a session: it carries ~15 top-level
 items, a 17-item §17 checklist, a 4-item §19 checklist and three documents, which is not one
@@ -503,11 +504,14 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 - **Bulk import loops the single-link endpoint client-side.** A server-side bulk route would
   be a second way to create a link that has to stay identical to the first. Fine for tens of
   rows; the answer at thousands is a job, not a bigger timeout.
-- **The `web` container image does not build.** `pnpm install` inside the build fails with
-  `getaddrinfo EAI_AGAIN registry.npmjs.org` across three attempts — Docker's build network
-  cannot resolve DNS on this machine. The host build is clean and the e2e runs against it,
-  so this is an environment fault rather than a code one, but the compose stack is not yet
-  complete from a cold clone and that is an honest gap.
+- **~~The `web` container image does not build.~~ Withdrawn in Phase 7b.** `pnpm install`
+  failed three times with `getaddrinfo EAI_AGAIN registry.npmjs.org` and that was read as
+  "Docker's build network cannot resolve DNS on this machine". It was a transient failure;
+  the image builds. Worse, the wrong diagnosis hid a real bug: because the container was
+  never run, nobody noticed that `output: standalone` ships no static assets, so the
+  dashboard served HTML that never hydrated. Both are fixed in 7b. **The e2e running against
+  a host build rather than the container is what let this through** — a green suite that
+  never exercised the artifact being shipped.
 - **The dashboard is dark-theme only.** Two themes means two accessible values for every
   chart colour, axis and grid line, which is real work with no payoff for a single-operator
   tool — and Phase 6's guardrail is that polish does not eat Phase 7.
@@ -526,7 +530,44 @@ Split into 7a (database), 7b (observability), 7c (Kubernetes), 7d (load tests + 
 - [x] **Carried from Phase 5:** `/me/stats` under 200 ms — **4 ms p50, 10.4 ms p95**
 - [ ] Read replica routing via explicit helper (two pools, no magic) — **not done**, see 7a deviations
 
-### Phase 7b–7d — remaining
+### Phase 7b, first half — container builds unblocked ✅
+
+Done ahead of the observability work, because 7c cannot build k8s images if the image build
+is believed to be broken.
+
+- [x] Establish that image builds are **not** broken — all five build with `--no-cache`
+- [x] `fetch-retries=5` + backoff in `.npmrc`, so a transient resolution failure retries
+- [x] BuildKit cache mount for the pnpm store in all five Dockerfiles
+- [x] **Fix the real `web` bug:** `output: standalone` ships no `.next/static`, so the
+      dashboard rendered but never hydrated
+- [x] Playwright e2e run against the **containerised** stack for the first time — 3/3
+- [x] `docker compose down` → `up` → e2e green, proving the stack is coherent from images
+
+**Verified:**
+
+| Check                             | Result                                                       |
+| --------------------------------- | ------------------------------------------------------------ |
+| `docker compose build --no-cache` | 5 of 5 images build                                          |
+| Static chunk over HTTP            | 404 → **200** after the standalone fix                       |
+| e2e against containers            | **3/3 pass** (previously 0/3, and never run this way at all) |
+| Full `down` → `up` → e2e          | 3/3 in 9.9 s once the pipeline is warm                       |
+| Create → redirect, via containers | `P69Dzr2` → `302` to the right destination                   |
+
+**Deviations and caveats:**
+
+- **Two phases published a wrong diagnosis from the same transient error.** Phase 6 concluded
+  the `web` image "does not build"; Phase 7a escalated it to "no image builds" and put it in
+  the risk register as unmitigated. Three `EAI_AGAIN` failures across two sessions were read
+  as a permanent property of the machine. Runtime DNS, build-time DNS and an HTTPS fetch to
+  the registry from inside a build all work, tested directly.
+- **The wrong diagnosis was load-bearing.** Believing the image could not be built is exactly
+  why nobody ran the container, which is why the hydration bug survived a phase whose DoD was
+  "e2e passes end to end". The e2e suite was green the whole time against a host build.
+- **The first containerised e2e run after a cold `up` exceeded 10 minutes.** Not a failure —
+  the first spec waits on Kafka consumer-group rebalance plus an aggregator flush. It passes
+  in ~10 s once warm. A cold-start budget belongs in the §19 CI wiring.
+
+### Phase 7b (observability), 7c, 7d — remaining
 
 - [ ] `kind` cluster; deployments/services/HPAs/PDBs/configmaps/ingress **actually applied**
 - [ ] Redirect HPA on RPS (custom metric), ingest HPA on consumer lag
@@ -592,12 +633,12 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
   claimed to measure had already failed to bind and exited, reporting a 10 ms startup and
   0 MB RSS. Each script now asserts the thing that was silently false, and each assertion is
   commented with the wrong number it would have produced.
-- **Docker image builds are broken for every service, not just `web`.** `pnpm install` inside
-  the build fails with `getaddrinfo EAI_AGAIN registry.npmjs.org`. Phase 6 recorded this for
-  `web` and called it an environment fault; it is worse than recorded, because it blocks `api`
-  and `aggregator` too. The 7a measurements were taken with those two services **running on
-  the host** against containerised infra. **`docker compose up` from a clean clone does not
-  currently produce a working stack**, and that is the largest open problem going into 7b.
+- **Docker image builds were reported here as broken for every service. That was wrong, and
+  it is corrected in the 7b notes below.** `pnpm install` inside the build failed with
+  `getaddrinfo EAI_AGAIN registry.npmjs.org` on three occasions across Phase 6 and 7a, and
+  both phases read a transient resolution failure as a permanent environment fault. Every
+  image builds. The 7a measurements were still taken with `api` and `aggregator` running on
+  the host, which is why they are reported against the host Node version.
 - **Read-replica routing was not built.** It was listed under Phase 7 generally rather than
   §17, and it needs a replica in compose plus a routing helper — closer to 7c's infrastructure
   work than to a measurement. Carried.
@@ -656,13 +697,13 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
 
 ## Risk register
 
-| Risk                                            | Mitigation                                                                                                                 |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| 5k RPS unreachable with k6 co-resident          | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint                              |
-| Thermal throttling skews latency                | 3 runs, warmup discarded, median + spread, quiet machine                                                                   |
-| 7.6 GB VM too small for 50M rows                | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                                                   |
-| Scaling curve flattens at 2 pods                | Reframed as bottleneck analysis — a better artifact anyway                                                                 |
-| Phase 6 polish eats Phase 7                     | Explicit guardrail: clean and dense is the bar                                                                             |
-| MaxMind key unavailable (O2)                    | Checked-in test mmdb + bring-your-own-key docs                                                                             |
-| Docker Desktop port-proxy corrupts benchmarks   | D12: k6 containerised on the compose network                                                                               |
-| **Docker build DNS failure blocks every image** | **Unmitigated.** Blocks `docker compose up` from a clean clone. Must be solved in 7b before k8s images can be built at all |
+| Risk                                                         | Mitigation                                                                                                                                        |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 5k RPS unreachable with k6 co-resident                       | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint                                                     |
+| Thermal throttling skews latency                             | 3 runs, warmup discarded, median + spread, quiet machine                                                                                          |
+| 7.6 GB VM too small for 50M rows                             | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                                                                          |
+| Scaling curve flattens at 2 pods                             | Reframed as bottleneck analysis — a better artifact anyway                                                                                        |
+| Phase 6 polish eats Phase 7                                  | Explicit guardrail: clean and dense is the bar                                                                                                    |
+| MaxMind key unavailable (O2)                                 | Checked-in test mmdb + bring-your-own-key docs                                                                                                    |
+| Docker Desktop port-proxy corrupts benchmarks                | D12: k6 containerised on the compose network                                                                                                      |
+| Transient registry failures read as permanent build breakage | **Resolved in 7b.** `fetch-retries=5` in `.npmrc` + a BuildKit cache mount for the pnpm store, so a DNS blip retries instead of failing the build |
