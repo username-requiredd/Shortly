@@ -4,10 +4,62 @@ A Bitly-class link shortener, built to demonstrate three things with evidence ra
 adjectives: **layered caching**, a **measured redirect hot path**, and a **schema that
 stays fast at 50M+ click rows**.
 
-> **Status: Phase 6 of 8 — dashboard and QR.** The rule for this repo: if a number is not in
-> [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with hardware, method, and a reproducible
-> script in [`bench/`](bench/), it does not appear here. See [`PLAN.md`](PLAN.md) for the
-> full plan and the target table.
+> **Status: Phase 7 of 8 complete — scale and observability.** The rule for this repo: if a
+> number is not in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with hardware, method, and a
+> reproducible script in [`bench/`](bench/), it does not appear here. See
+> [`PLAN.md`](PLAN.md) for the full plan, the target table, and an honest list of what was
+> missed.
+
+## The numbers
+
+Measured on an i7-1255U laptop (2 P-cores + 8 E-cores, 15 W), Docker Desktop on WSL2.
+Method for every figure is in [BENCHMARKS.md](docs/BENCHMARKS.md).
+
+|                                            | Result                     | §2 target             |
+| ------------------------------------------ | -------------------------- | --------------------- |
+| Redirect p99, cache hit                    | **3.26 ms**                | < 15 ms               |
+| DB queries on a cache hit                  | **0**                      | 0                     |
+| 60,000-code enumeration scan               | **1 database query**       | —                     |
+| Rollups vs raw over 50M rows               | **124,225× faster**        | —                     |
+| Analytics p95, all 7 endpoints             | **4–186 ms**               | < 200 ms              |
+| `/me/stats` over 50M rows                  | **4 ms** (from 13,938 ms)  | < 200 ms              |
+| Zero loss on clean shutdown                | **0 lost** of 400 buffered | 0                     |
+| Availability with Redis down               | **0 wrong answers, 0 5xx** | 100%                  |
+| Redirect p99 estimate error, tuned buckets | **0.9%** (from 6.4%)       | —                     |
+| Ingest throughput                          | 6,265 ev/s                 | ≥ 10,000 — **missed** |
+| Cache hit ratio, Zipfian(1.1)              | 93.6% and climbing         | ≥ 98% — **missed**    |
+| Sustained rps, single node                 | ~2,900                     | ≥ 5,000 — **missed**  |
+
+The three misses are the interesting ones and none of them is rounded up. Full accounting
+in [PLAN.md](PLAN.md).
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  visitor([visitor]) -->|GET /:code| R[redirect<br/>Fastify, no ORM]
+  R -->|L1 LRU 5s| R
+  R -->|L2 + Bloom| RD[(Redis)]
+  R -.->|miss only| PG[(Postgres)]
+  R -->|302| visitor
+
+  R ==>|ring buffer,<br/>never blocks| K{{Kafka<br/>clicks.raw}}
+  K --> I[ingest<br/>enrich, dedupe]
+  I --> PG
+  I --> K2{{clicks.enriched}}
+  K2 --> A[aggregator<br/>1-min windows]
+  A -->|rollups| PG
+
+  user([operator]) --> W[dashboard] --> API[api<br/>NestJS]
+  API --> PG
+  API --> RD
+  API --> M[(MinIO<br/>QR bytes)]
+```
+
+The load-bearing decision is the double line: a click event is pushed into an in-process
+ring buffer **synchronously** and flushed by a separate timer, so no broker problem — slow,
+partitioned, or dead — can appear in a redirect's latency. Killing Kafka mid-load leaves the
+redirect p99 unchanged; what moves instead is a counter that says events were dropped.
 
 ## What the cache is worth
 
@@ -270,6 +322,48 @@ devDependency that `config.ts` imports at runtime.
 
 [docs/kubernetes.md](docs/kubernetes.md) has the layout, the numbers, and a section on the
 four things that applied cleanly, reported no error, and did not work.
+
+### The scaling curve, and why it stops
+
+§16 asked for a 1→N scaling curve. The deliverable was reframed early as **the curve plus a
+bottleneck analysis**, on the grounds that a clean 4× line on a 12-thread laptop would be the
+less believable artifact. That reframing turned out to be the whole result.
+
+|                                 Pods | Achieved rps | rps/pod | Efficiency | Redirect CPU | Loop lag p99 | Cache hit |
+| -----------------------------------: | -----------: | ------: | ---------: | -----------: | -----------: | --------: |
+|                                    1 |        1,644 |   1,644 |       1.00 |       1.11 c |      0.394 s |      100% |
+|                                    2 |        2,205 |   1,102 |       0.67 |       2.05 c |      0.331 s |      100% |
+|                                    3 |        2,402 |     801 |       0.49 |       2.98 c |      0.466 s |      100% |
+|                                    4 |        2,798 |     700 |       0.43 |       3.77 c |      0.236 s |      100% |
+|                                    6 |        3,084 |     514 |       0.31 |       4.57 c |      0.158 s |      100% |
+| **control** (`/health/live`, 6 pods) |    **3,236** |       — |          — |       2.50 c |      0.030 s |         — |
+
+Six times the pods buys 1.88× the throughput. But the control row — the identical generator
+offering the identical rate at a trivial endpoint — achieves 3,236, and the six-pod point
+reaches **95% of that**. The harness runs out before the service does, and the script says so
+itself rather than letting the table be read the other way.
+
+What the curve does establish: **one redirect pod is CPU-bound at ~1 core and ~1,650 rps**,
+and Postgres is nowhere near it — the cache hit ratio is 100% at every point and the database
+serves zero queries throughout. Event loop lag _falls_ as pods are added, which is a service
+with spare capacity, not one saturating. What it cannot establish is where the curve would
+actually flatten; that needs the load generator on a different machine.
+
+### What a misconfigured observability stack costs
+
+Found while smoke-testing the scenario suite, and larger than anything the caching work
+bought. Same commit, same stack, 500 rps:
+
+| Configuration                                                                 |     p50 |           p99 |
+| ----------------------------------------------------------------------------- | ------: | ------------: |
+| Log every redirect, trace exporter pointed at a collector that is not running | 3.44 ms | **219.77 ms** |
+| Sampled logging (1/1000), exporter still unreachable                          | 2.05 ms | **130.52 ms** |
+| Sampled logging, tracing off — the committed default                          | 1.27 ms |  **38.76 ms** |
+
+Unsampled logging costs **1.7×** on the tail; a trace exporter that cannot resolve its
+collector costs **3.4×**. The second is the dangerous one: nothing reports it. The service
+starts, logs `tracing enabled`, serves correct responses, and every span batch quietly fails
+and retries on the same event loop.
 
 ## Quickstart
 

@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   The third Phase 4 definition-of-done condition. Click events are buffered in memory and
-  flushed in batches, which is what keeps the redirect path fast — and which means a
+  flushed in batches, which is what keeps the redirect path fast -- and which means a
   process that exits carelessly drops whatever it was holding.
 
   To make the test meaningful the flush interval is raised to a minute and the batch size

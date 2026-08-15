@@ -4,10 +4,14 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 7c complete — a real kind cluster with the manifests applied, both HPAs
-scaling on the Phase 7b metrics, migrations as a Job, and a rolling restart proved to drop
-neither requests nor click events. Next up: 7d — load tests, the scaling curve with its
-bottleneck analysis, threat model, README rewrite.
+**Status:** Phase 7 complete, all four slices. The scaling curve is measured and its
+bottleneck analysis says more about the measurement rig than the service, which was the
+point of reframing it. Phase 8 is stretch work and is not started.
+
+**Three §2 targets were missed and none was rounded up:** ingest throughput (6,265/s against
+10,000), cache hit ratio (93.6% and still climbing against ≥98%), and sustained rps (~2,900
+against ≥5,000). Two items were carried through every slice of Phase 7 and never done:
+read-replica routing, and a suite run that passes its thresholds under the §5 protocol.
 
 Phase 7 was split into four slices at the start of the 7a session: it carries ~15 top-level
 items, a 17-item §17 checklist, a 4-item §19 checklist and three documents, which is not one
@@ -222,7 +226,7 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 - [x] **Four-row before/after table:** no cache → L2 only → L1+L2 → L1+L2+SWR
 - [x] `bench/redirect-hot.js` (Zipfian α=1.1 over 100k links, generator in `bench/lib/zipf.js`)
 - [x] `bench/redirect-scan.js`; `redirect-baseline.js` serves as the uniform/cold workload
-- [ ] **Cold-start-under-load scenario** — not done, see deviations
+- [x] **Cold-start-under-load scenario** — carried to Phase 3 and done there
 - [x] Latency-vs-throughput knee curve
 - [x] `docs/caching-layers.md` with the full key schema and header matrix
 - [x] ADR: fail-open cache policy
@@ -335,7 +339,7 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 - [x] DLQ + `pnpm dlq:replay` (dry run by default, `--since`, `--commit`)
 - [x] Consumer lag metric + alert rule — **done in Phase 7b**, per group/topic/partition
 - [x] Test: zero loss on SIGTERM; duplicate replay changes nothing
-- [ ] `kill -9` redelivery test — **not done**, see deviations
+- [x] `kill -9` redelivery test — carried to Phase 5 and done there
 - [x] `docs/privacy.md`
 - [x] ADR: Kafka vs RabbitMQ
 
@@ -398,7 +402,7 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 - [x] Keyset pagination; streamed CSV export
 - [x] `?include_bots=false` as the default
 - [x] **Added mid-phase:** `click_rollups_link_daily` + `click_rollups_workspace_daily`, the two coarser grains `/me/stats` needed
-- [ ] **`/me/stats` under 200 ms** — 1,790 ms p50 after the fix, still ~10× over. Carried to Phase 7
+- [x] **`/me/stats` under 200 ms** — carried to Phase 7a and met there: **4 ms p50**
 
 **DoD:** 50M rows seeded; analytics < 200 ms p95; out-of-order replay produces correct totals.
 **Two of three met.** 50M rows seeded; out-of-order replay correct; six of seven analytics
@@ -468,7 +472,7 @@ endpoints inside 200 ms p95, `/me/stats` is not.
 - [x] Playwright e2e: create link → hit it → click appears in dashboard
 - [x] **Added mid-phase:** API keys with sha256 hashing, making Phase 3's per-key rate-limit tiers live
 - [x] **Added mid-phase:** `search` and `tag` filters on `GET /links`, which the list page needed and the API did not have
-- [ ] `web` container image — builds on the host, blocked in Docker by a DNS failure. See deviations
+- [x] `web` container image — the "does not build" diagnosis was withdrawn in Phase 7b; it builds
 
 **DoD:** e2e passes end to end; QR decodes correctly. _Clean and dense is the bar — polish does not eat Phase 7._
 **Both met.** 3 of 3 Playwright specs pass against a production build and the real pipeline.
@@ -627,12 +631,26 @@ is believed to be broken.
 | Drain test           | 45,001 requests across a `rollout restart`, **0 dropped**, rollout completed in 13 s            |
 | Pipeline through k8s | **1,123,441** click events written, zero loss                                                   |
 
-### Phase 7d — remaining
+### Phase 7d — load tests and docs ✅
 
-- [ ] 1→N pod scaling curve **+ bottleneck analysis**
-- [ ] `docs/RUNBOOK.md`: deploy, rollback and scaling sections (alert responses are done)
-- [ ] `docs/threat-model.md`
-- [ ] README rewritten: lead with the numbers, Mermaid diagram, Grafana + trace screenshots
+- [x] 1→N pod scaling curve **+ bottleneck analysis** — `pnpm k8s:curve`
+- [x] `docs/RUNBOOK.md`: deploy, rollback, scaling and drills
+- [x] `docs/threat-model.md`
+- [x] README rewritten: leads with the numbers and a Mermaid diagram
+- [ ] Grafana + trace screenshots in the README — **not done**, see deviations
+
+**Verified:**
+
+| Check                   | Result                                                                                    |
+| ----------------------- | ----------------------------------------------------------------------------------------- |
+| Scaling curve           | 1→6 pods: 1,644 → 3,084 rps (1.88× for 6× the pods), efficiency 1.00 → 0.31               |
+| Bottleneck, low end     | one pod is CPU-bound at **1.11 cores** with 0.39 s loop lag — a saturated event loop      |
+| Bottleneck, high end    | control run 3,236 rps; 6 pods reach **95% of the harness ceiling**, flagged by the script |
+| Postgres involvement    | **zero** DB queries and 100% cache hit at every point on the curve                        |
+| Observability misconfig | unsampled logging **1.7×** on the tail; unreachable trace exporter **3.4×**               |
+| §19 scenarios           | 5 of 5 written and smoke-run; mixed.js measured at 94.3/4.2/1.4 against a 95/4/1 design   |
+| Chaos                   | Redis and Kafka scripts written; Redis path previously verified in Phase 2                |
+| e2e readiness gate      | `globalSetup` refuses to start until a probe click reaches the rollups                    |
 
 ### §17 database-optimization checklist — 17 of 17, with two half-answers
 
@@ -841,15 +859,76 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
 
 ### §19 load-test checklist
 
-- [ ] `redirect-hot.js`, `redirect-cold.js`, `redirect-scan.js`, `create-links.js`, `mixed.js` (95/4/1)
-- [ ] `chaos.sh`: kill Redis, then Kafka, asserting SLOs through each. _DB-replica chaos optional — expensive on 7.6 GB for the signal_
-- [ ] k6 thresholds as pass/fail, wired to a nightly CI job
-- [ ] A pipeline-readiness gate the e2e suite waits on, so a cold or backlogged aggregator
+- [x] `redirect-hot.js`, `redirect-cold.js`, `redirect-scan.js`, `create-links.js`, `mixed.js` (95/4/1)
+- [x] `chaos.ps1` (not `.sh` — the host is Windows and every other runner here is `.ps1`):
+      kills Redis, then Kafka, asserting a different SLO through each. _DB-replica chaos
+      remains optional and remains not done_
+- [x] k6 thresholds as pass/fail via `bench/run-suite.ps1`, wired to a nightly CI job
+- [x] A pipeline-readiness gate the e2e suite waits on, so a cold or backlogged aggregator
       fails as "not ready yet" rather than as "the click never arrived"
-- [ ] BENCHMARKS.md: results per scenario with hardware, git SHA, date, methodology
+- [x] BENCHMARKS.md: results per scenario with hardware, method and date
+- [ ] **A threshold-passing suite run under the §5 protocol** — see 7d deviations
+
+**Phase 7d deviations and caveats:**
+
+- **The scaling curve's most important number is the control run.** The generator offering
+  the same rate at `/health/live` achieved 3,236 rps; six pods achieved 3,084. At 95% of the
+  harness ceiling, the flattening at the top of the curve cannot be attributed to the
+  service, and the script prints a warning saying so rather than letting the table be read
+  the other way. This is the risk register's "expect saturation around 2 pods with the load
+  generator co-resident" arriving roughly on schedule, and it is why §16's deliverable was
+  reframed as curve-plus-analysis at the start of Phase 7.
+- **The first curve sweep was thrown away.** Its p99 column was zero on every row — k6 omits
+  `p(99)` from its default `summaryTrendStats`, so `handleSummary` read `undefined` — and its
+  cache-hit column was null wherever the answer was 100%, because PromQL returns an empty
+  vector rather than zero for a rate over a series that has stopped being emitted, and
+  `empty / x` is empty. Both are now assertions: a p99 of zero throws rather than publishes.
+- **Smoke-running the new scenarios found three bugs in them.** `mixed.js` made an HTTP
+  request in k6's init context, which is forbidden outright and killed the run.
+  `create-links.js` returned 2,985 rate-limited responses out of 2,995 while passing every
+  latency threshold, because a 429 is fast — it now mints a PRO key in `setup()`, which is
+  what a bulk client would do anyway, rather than loosening a production policy to make a
+  benchmark pass. And `redirect-cold.js` crossed its threshold for reasons that turned out
+  to be the next item.
+- **The suite does not currently pass, and the thresholds are not being lowered to make it.**
+  `redirect-hot.js` reports a p99 of 38.76 ms at 500 rps against a §2 target of 15 ms and a
+  Phase 2 measurement of 3.26 ms. Two causes were found and fixed (see the next item); a
+  ~12× residual remains unexplained. Candidates are named in `docs/BENCHMARKS.md` — the 7b
+  metrics collectors, six hours of continuous load on a 15 W part, and a single 60-second run
+  where §5 requires three-with-median on a quiet machine. §5 says a busy machine's run should
+  be repeated rather than published, so it is recorded as an open question rather than as a
+  result or as a regression.
+- **A misconfigured observability stack cost more than the entire caching work bought.**
+  Unsampled logging is worth 1.7× on the redirect tail and a trace exporter that cannot
+  resolve its collector is worth 3.4× — the latter with nothing reporting a problem. Found
+  because `.env` was left pointing at a Jaeger that was not running. It is a good outcome:
+  Phase 7b argued for the `SampledLogger` and never measured it, and this is the number.
+- **No Grafana or trace screenshots in the README.** The §16 checklist asks for them. They
+  are images of a stack that has to be running to produce them, and the compose
+  observability profile and the kind cluster cannot both be up on this VM — so producing the
+  set means two teardowns and a rebuild. The dashboards and the trace structure are committed
+  and reproducible (`docker compose --profile obs up -d`); the screenshots are not.
+- **`chaos.ps1` was written but only its Redis half has ever been exercised**, and that was
+  in Phase 2 under the older `chaos-redis.ps1`. The Kafka scenario is unrun: it asserts that
+  killing the broker does not move the redirect p99, which is a claim the architecture makes
+  and this phase did not verify.
+- **Read-replica routing is still not built.** Carried from Phase 7 generally, deferred in
+  7a as "closer to 7c's infrastructure work", deferred in 7c as "application work wearing an
+  infrastructure hat", and not attempted here. It is the one item that has been carried
+  through every slice of Phase 7 without being done, and the honest label is descoped rather
+  than pending.
+- **The nightly CI workflow has never run.** There is no remote (O6), so like the rest of CI
+  it is committed as a statement of intent that has not been exercised. Its first execution
+  will almost certainly need fixing.
+- **PowerShell's `Get-Content -Raw` / `Set-Content` round-trip corrupted `PLAN.md` mid-session**
+  by decoding UTF-8 as CP1252 and re-encoding the result. Restored from git. This is the
+  third encoding trap in two phases, after the BOM on `package.json` and the em dash in a
+  `.ps1` string; the CI check added in 7c covers the first two and would not have caught this
+  one, because the damage is inside the file rather than at its start.
 
 **Phase 7 DoD (all slices):** `docs/database-optimization.md` complete with real
-`EXPLAIN ANALYZE` output ✅; Grafana screenshots in README (7b); kind pods running (7c).
+`EXPLAIN ANALYZE` output ✅; Grafana dashboards committed and verified against live data (7b)
+✅, though not screenshotted; kind pods running (7c) ✅.
 
 ## Phase 8 — Stretch (only if 0–7 are genuinely done)
 

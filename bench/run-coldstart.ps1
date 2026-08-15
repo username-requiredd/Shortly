@@ -13,7 +13,7 @@
   becomes its own database query. The number to watch is `dbQueries` against `resolves`:
   the gap is duplicate work that never reached Postgres.
 
-  It is also the realistic shape of a deploy — every new pod starts here.
+  It is also the realistic shape of a deploy -- every new pod starts here.
 #>
 [CmdletBinding()]
 param(

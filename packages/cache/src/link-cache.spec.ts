@@ -1,4 +1,4 @@
-﻿import { FakeRedis } from './fake-redis';
+import { FakeRedis } from './fake-redis';
 import { NEGATIVE_MARKER, cacheKeys } from './keys';
 import { LinkCache, bloomReadyKey, type CachedLink, type LinkCacheOptions } from './link-cache';
 

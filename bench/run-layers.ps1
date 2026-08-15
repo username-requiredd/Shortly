@@ -3,7 +3,7 @@
   Runs the same Zipfian workload against four cache configurations of the same image.
 
 .DESCRIPTION
-  This produces the four-row before/after table in docs/BENCHMARKS.md — the caching story
+  This produces the four-row before/after table in docs/BENCHMARKS.md -- the caching story
   told in numbers rather than asserted.
 
     1. no cache      no Redis, L1 disabled. Every request is a database query.
@@ -13,7 +13,7 @@
 
   Rows 2-4 run with a 10-second L2 TTL rather than the production hour. At an hour, no
   entry would expire inside a 60-second run and rows 3 and 4 would be identical by
-  construction — the SWR path would never execute. Ten seconds makes expiry happen often
+  construction -- the SWR path would never execute. Ten seconds makes expiry happen often
   enough to measure. Row 1 has no cache so TTL is irrelevant to it.
 
   Each configuration recreates the redirect container (clearing L1), warms up for 20s,

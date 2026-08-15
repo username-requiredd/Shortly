@@ -1,0 +1,128 @@
+# One point on the scaling curve. Run once per replica count by tools/k8s-scaling-curve.ps1.
+#
+# The offered rate is deliberately far above what any replica count can serve, so the
+# measurement is "what did it achieve", not "did it keep up". At every point the generator
+# is asking for the same thing; the only variable is how many pods are answering.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: curve-test-script
+  namespace: shortly
+data:
+  curve-test.js: |
+    import http from 'k6/http';
+    import { check } from 'k6';
+
+    const RATE = Number(__ENV.RATE || 4000);
+    const DURATION = __ENV.DURATION || '60s';
+    const WARMUP = __ENV.WARMUP || '20s';
+    const TARGET = __ENV.TARGET || 'http://redirect:8080';
+    const CODE = __ENV.CODE;
+    // The control run points at /health/live instead of a redirect. Same generator, same
+    // rate, no application work -- so whatever it achieves is the generator's ceiling on
+    // this machine, and any curve point at or near it is measuring k6, not the service.
+    const PATH = __ENV.PATH_OVERRIDE || `/${CODE}`;
+    const EXPECT = Number(__ENV.EXPECT_STATUS || 302);
+
+    export const options = {
+      scenarios: {
+        warmup: {
+          executor: 'constant-arrival-rate',
+          rate: Math.round(RATE / 4),
+          timeUnit: '1s',
+          duration: WARMUP,
+          preAllocatedVUs: 200,
+          maxVUs: 1200,
+          gracefulStop: '0s',
+          tags: { phase: 'warmup' },
+        },
+        measure: {
+          executor: 'constant-arrival-rate',
+          rate: RATE,
+          timeUnit: '1s',
+          duration: DURATION,
+          startTime: WARMUP,
+          preAllocatedVUs: 400,
+          maxVUs: 2000,
+          gracefulStop: '5s',
+          tags: { phase: 'measure' },
+        },
+      },
+      // k6's default trend stats are avg/min/med/max/p(90)/p(95) -- p(99) is NOT among
+      // them. Without this line `handleSummary` reads `values['p(99)']` as undefined, and
+      // the driver rounds it to 0, so the p99 column of the published curve was zero on
+      // every row of its first run. A column that is identically zero is not a small
+      // number; it is a missing measurement wearing one.
+      summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
+      discardResponseBodies: true,
+    };
+
+    export default function () {
+      const res = http.get(`${TARGET}${PATH}`, { redirects: 0, tags: { name: 'redirect' } });
+      check(res, { 'expected status': (r) => r.status === EXPECT });
+    }
+
+    // A single machine-readable line, so the driver does not have to parse k6's table.
+    // Only the `measure` scenario's numbers are reported: the warmup exists to fill L1 and
+    // to let the pods reach steady state, and folding it in would drag every quantile
+    // toward the cold path.
+    export function handleSummary(data) {
+      const m = data.metrics;
+      const pick = (name, key) => (m[name] && m[name].values ? m[name].values[key] : null);
+
+      const out = {
+        achieved_rps: pick('http_reqs', 'rate'),
+        requests: pick('http_reqs', 'count'),
+        dropped_iterations: pick('dropped_iterations', 'count') || 0,
+        failed_rate: pick('http_req_failed', 'rate'),
+        p50_ms: pick('http_req_duration', 'med'),
+        p95_ms: pick('http_req_duration', 'p(95)'),
+        p99_ms: pick('http_req_duration', 'p(99)'),
+        max_vus: pick('vus_max', 'max'),
+      };
+
+      return { stdout: `\nCURVE_RESULT ${JSON.stringify(out)}\n` };
+    }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: curve-test
+  namespace: shortly
+  labels: { app.kubernetes.io/name: curve-test }
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: curve-test }
+    spec:
+      restartPolicy: Never
+      # Pinned to the control plane, which runs no application pods. Otherwise the
+      # generator competes for CPU with the very pods it is measuring, and the curve
+      # flattens because the load generator got slower -- a result that would look
+      # identical to the service saturating.
+      nodeSelector:
+        ingress-ready: 'true'
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Equal
+          effect: NoSchedule
+      containers:
+        - name: k6
+          image: grafana/k6:0.55.0
+          args: ['run', '--no-usage-report', '/scripts/curve-test.js']
+          env:
+            - { name: TARGET, value: 'http://redirect:8080' }
+            - { name: CODE, value: REPLACE_CODE }
+            - { name: RATE, value: 'REPLACE_RATE' }
+            - { name: DURATION, value: 'REPLACE_DURATION' }
+            - { name: PATH_OVERRIDE, value: 'REPLACE_PATH' }
+            - { name: EXPECT_STATUS, value: 'REPLACE_STATUS' }
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts }
+          resources:
+            requests: { cpu: '2', memory: 512Mi }
+            limits: { memory: 1Gi }
+      volumes:
+        - name: scripts
+          configMap: { name: curve-test-script }

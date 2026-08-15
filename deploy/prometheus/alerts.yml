@@ -1,4 +1,4 @@
-﻿# The five alerts brief Â§18 asks for, plus the one that catches the case where none of the
+# The five alerts brief Â§18 asks for, plus the one that catches the case where none of the
 # other five can fire because nothing is reporting.
 #
 # Every `for:` here is a deliberate choice about what a transient version of the condition

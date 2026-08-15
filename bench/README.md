@@ -80,6 +80,10 @@ sent, so a driver that falls behind cannot hide its own delay inside the result.
 | `codec.mjs`             | Short-code encode/decode microbenchmark                                                                                                                             |
 | `serialization.mjs`     | JSON vs msgpack for the cached payload                                                                                                                              |
 | `lib/zipf.js`           | Zipfian sampler shared by the load scripts                                                                                                                          |
+| `redirect-cold.js`      | Uniform random against the _cached_ service with a cold L1. The deploy transient, not the Phase 1 "before" number                                                   |
+| `create-links.js`       | The write path. Mints a PRO key in `setup()` -- anonymous creation is 10/hour, so without one this measures the limiter                                             |
+| `mixed.js`              | 95/4/1 redirects/analytics/creates. The only scenario that is not isolated, because interference is the thing it exists to find                                     |
+| `chaos-kafka.js`        | Redirect load while the broker is killed. Stricter than the Redis scenario: the p99 threshold does not move                                                         |
 | `histogram-buckets.mjs` | Prometheus bucket resolution: replays real redirect latencies through the default and tuned boundaries and reports the quantile-estimate error against ground truth |
 
 ## Runners
@@ -93,7 +97,27 @@ powershell -File bench/run-layers.ps1 -Rate 1000 -Duration 60s
 
 # Stop Redis mid-load and assert the service keeps answering correctly
 powershell -File bench/chaos-redis.ps1 -Rate 500
+
+# Both failures in sequence, with a different SLO asserted through each
+pnpm bench:chaos
+
+# The whole section 19 set with thresholds as pass/fail. This is what nightly CI runs.
+pnpm bench:suite
 ```
+
+## Two rules learned the expensive way
+
+**Lift the per-IP limiter, or measure it.** Three separate benchmarks in this project have
+been ruined by forgetting: Phase 3's cold-start run returned 11,999 of 60,001 requests,
+Phase 7b's histogram benchmark reported `302x6638 429x13362`, and Phase 7c's scale test was
+refused 53% of the time and concluded the autoscaler did not work. Every runner here sets
+`REDIRECT_RATE_LIMIT` and every scenario that can be rate-limited asserts on a `checks{...}`
+sub-metric, because a 429 is fast and passes every latency threshold.
+
+**Turn the trace exporter off, or point it at something.** An `OTEL_EXPORTER_OTLP_ENDPOINT`
+set while the collector is not running costs **3.4x on the redirect p99**, silently -- the
+service starts, logs `tracing enabled`, and every span batch fails and retries on the same
+event loop. `.env.example` leaves it empty for this reason.
 
 `summarise.mjs` aggregates k6 `--summary-export` files into the median/spread table that
 goes into the docs.

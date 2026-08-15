@@ -693,6 +693,160 @@ on real runs before the numbers above existed:
 
 ---
 
+## Phase 7d — the scaling curve, and why it stops
+
+Script: `tools/k8s-scaling-curve.ps1` · `pnpm k8s:curve` · date 2026-08-15 · three-node kind
+cluster, everything in-cluster, Postgres holding ~100k links and no click history.
+
+§16 asked for a 1→N pod scaling curve. `PLAN.md` reframed the deliverable as **the curve
+plus a bottleneck analysis**, on the grounds that a suspiciously clean 4× line on a 12-thread
+laptop is the less believable artifact. That reframing turned out to be the entire result.
+
+Method: the HPA is suspended so the replica count stays where it is put, the generator is
+pinned to the control-plane node (which runs no application pods), and every point is
+offered the identical **4,000 rps** — far above what any replica count can serve, so the
+measurement is capacity rather than "did it keep up". 20 s warmup discarded, 60 s measured.
+
+### The curve
+
+| Point       | Pods | Achieved rps | rps/pod | Efficiency | p50     | p99      | Redirect CPU | Loop lag p99 | Cache hit |
+| ----------- | ---- | ------------ | ------- | ---------- | ------- | -------- | ------------ | ------------ | --------- |
+| **control** | 6    | **3,235.7**  | —       | —          | 1.12 ms | 55.4 ms  | 2.50 c       | 0.030 s      | —         |
+| 1 pod       | 1    | 1,643.9      | 1,643.9 | 1.00       | 192 ms  | 519 ms   | 1.11 c       | 0.394 s      | 100%      |
+| 2 pods      | 2    | 2,204.6      | 1,102.3 | 0.67       | 203 ms  | 2,425 ms | 2.05 c       | 0.331 s      | 100%      |
+| 3 pods      | 3    | 2,402.1      | 800.7   | 0.49       | 200 ms  | 3,908 ms | 2.98 c       | 0.466 s      | 100%      |
+| 4 pods      | 4    | 2,797.9      | 699.5   | 0.43       | 124 ms  | 740 ms   | 3.77 c       | 0.236 s      | 100%      |
+| 6 pods      | 6    | 3,084.3      | 514.0   | 0.31       | 44 ms   | 334 ms   | 4.57 c       | 0.158 s      | 100%      |
+
+Six times the pods buys **1.88× the throughput**. Scaling efficiency falls to 0.31.
+
+### The control run is the finding
+
+The **control** row offers the same 4,000 rps at `/health/live` — same generator, same
+network path, no application work. It achieves 3,235.7 rps.
+
+The six-pod point achieves 3,084.3. **That is 95% of the harness ceiling.** The script says
+so itself and refuses to let the table be read the other way:
+
+```
+harness ceiling 3235.7 rps vs best service point 3084.3 rps (1.05x headroom)
+WARNING: the service is within 30% of the harness ceiling. The flattening at the
+         top of this curve cannot be attributed to the service alone.
+```
+
+So the honest reading of this table is in two halves, and only the first half is about the
+service.
+
+### Where the work actually went
+
+**1 → 2 pods: the pod is the bottleneck, and it is one CPU.** At one replica the redirect
+process burns **1.11 cores** — a single Node event loop, saturated — with p99 loop lag at
+394 ms. This is the single-threaded ceiling, and it is why the service scales horizontally
+at all. Adding the second pod buys 34% more throughput.
+
+**Postgres is not involved anywhere on this curve.** The cache hit ratio is **100% at every
+point** and `db_queries_per_s` is **0** across the board. Whatever is limiting this, it is
+not the database — which is worth stating because "add pods until the database melts" is the
+expected shape of this experiment and it is not what happened.
+
+**4 → 6 pods: the pods get _less_ busy, not more.** Event loop lag falls from 0.47 s at
+three pods to 0.16 s at six, and p50 latency falls from 200 ms to 44 ms. A service that was
+saturating would show the opposite. The pods have spare capacity and are not being given
+work fast enough — because the generator, kube-proxy and the pods are all competing for the
+same ten vCPUs.
+
+**Total redirect CPU tops out at 4.57 cores.** On a 10-CPU VM also running a Kubernetes
+control plane, Postgres, Redpanda, Redis, MinIO, Prometheus and a 2-core load generator,
+that is the machine being full — not the software.
+
+### What this does and does not establish
+
+- **Established:** a single redirect pod is CPU-bound at ~1 core and ~1,650 rps under
+  saturation; horizontal scaling works; the database is not the constraint at this scale;
+  the deployment sustains ~3,000 rps.
+- **Not established:** where the curve would actually flatten. The measurement stops being
+  about the service somewhere between four and six pods, and no amount of re-running on this
+  hardware will fix that. Answering it needs the generator on a separate machine.
+
+The §2 target of ≥5,000 rps sustained is **not reached** here, and this run cannot tell you
+whether that is the service or the box. The compose stack's uncached ceiling of ~2,900 rps
+(Phase 2) and this cluster's ~3,100 are close enough, on the same hardware with a heavier
+stack co-resident, to suggest the machine rather than the architecture — but that is a
+suggestion, not a measurement, and it is labelled as one.
+
+### Caveats
+
+- **Latency here is under 1.3–2.4× overload** and is not comparable with the §2 figures. At
+  4,000 offered against ~1,650 served, p99 is mostly queue. The non-monotonic p99 column
+  (519 → 2,425 → 3,908 → 740 → 334 ms) is queue dynamics, not a property of the service.
+- **The 1-pod point returned 1.3% errors**, which the script flagged during the run. That
+  point measures a saturated service including its failures, not clean capacity.
+- **Single run per point.** §5's three-runs-with-median protocol governs the §2 latency
+  targets; a twenty-minute sweep is not affordable three times, and the conclusion here
+  turns on a 5% margin that no amount of averaging would move.
+- **The first run of this sweep was thrown away.** Its p99 column was zero on every row —
+  k6 omits `p(99)` from its default `summaryTrendStats`, so `handleSummary` read `undefined`
+  and the driver rounded it — and its cache-hit column was null at every point where the
+  answer was 100%, because PromQL returns an _empty vector_ rather than zero for a rate over
+  a series that has stopped being emitted, and `empty / x` is empty. Both are now assertions
+  in the driver: a p99 of zero throws rather than publishes.
+
+---
+
+## Phase 7d — what a misconfigured observability stack costs
+
+Found while smoke-testing the §19 scenario set, and worth its own section because the effect
+is larger than anything the caching work bought.
+
+`redirect-hot.js` at 500 rps started reporting a **p99 of 219.77 ms** against a service whose
+Phase 2 figure was 3.26 ms. The median was barely moved (3.44 ms). Median fine, tail
+destroyed, is not the shape of a slow machine.
+
+Two causes, both configuration, isolated one at a time. Same commit, same stack, same
+60-second run at 500 rps:
+
+| Configuration                                                                   |     p50 |      p95 |           p99 |
+| ------------------------------------------------------------------------------- | ------: | -------: | ------------: |
+| Log every redirect, `OTEL_EXPORTER_OTLP_ENDPOINT` set with no collector running | 3.44 ms | 75.82 ms | **219.77 ms** |
+| Sampled logging (1/1000), exporter still unreachable                            | 2.05 ms | 43.56 ms | **130.52 ms** |
+| Sampled logging, tracing off — the committed default                            | 1.27 ms | 12.98 ms |  **38.76 ms** |
+
+**Unsampled logging costs 1.7× on the tail.** Phase 7b argued for the `SampledLogger` on the
+grounds that "logging every redirect at 5k RPS is its own outage" — that the cost is
+synchronous string construction plus a blocking write to a pipe — and then never measured
+it. This is the number. It is measured at 500 rps, an order of magnitude below the rate the
+argument was about.
+
+**A trace exporter that cannot resolve its collector costs 3.4× on the tail.** This is the
+more interesting one, because nothing is misconfigured in a way anything reports. The
+service starts, logs `tracing enabled`, serves correct responses, and every span batch then
+fails with `getaddrinfo ENOTFOUND jaeger` and retries on the same event loop. There is no
+alert for it and no metric that names it. The stack was brought up without `--profile obs`
+while `.env` still pointed at Jaeger — a two-word mistake with a 3.4× effect.
+
+The mitigation is in `.env.example` and `.env`: the endpoint is **empty by default**, so
+tracing is off unless someone opts in, and the comment says to start the profile with it.
+
+### The residual gap, unresolved
+
+Even in the third configuration the p99 is **38.76 ms at 500 rps**, against a §2 target of
+15 ms and a Phase 2 measurement of 3.26 ms at 1,000 rps. Roughly 12× unexplained.
+
+Candidates, none of them tested: the metrics histogram and prom-client default collectors
+added in 7b; six hours of continuous load on a thermally-throttled 15 W part before this run;
+a Postgres now holding the 50M-row Phase 5 table (though the cache hit ratio is ~100%, so it
+is not being read); and the fact that this was a single 60-second run rather than §5's
+three-with-median on a quiet machine — which §5 explicitly says should be repeated rather
+than published.
+
+**So it is not published as a result.** It is recorded as an open question with the
+candidates named, and the next step is a §5-protocol run on a cold machine with nothing else
+on it. What can be said is that the §19 suite's thresholds encode §2 and are not currently
+met on this hardware in this state, and that lowering them to match would be fitting the
+target to the measurement.
+
+---
+
 ## Not yet measured
 
 Recorded so the gaps are visible rather than implied:

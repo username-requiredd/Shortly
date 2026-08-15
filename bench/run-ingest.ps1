@@ -8,7 +8,7 @@
 
   The two phases have to be separate. With the consumers running during production they
   drain as fast as the producer fills, the timer catches only the tail, and the reported
-  rate is meaningless — the first attempt at this measurement reported 88,000 events/sec
+  rate is meaningless -- the first attempt at this measurement reported 88,000 events/sec
   that way, which was the drain of a few thousand leftovers rather than the pipeline's
   actual capacity.
 

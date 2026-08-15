@@ -1,4 +1,4 @@
-﻿# Build context is the repo root. See apps/redirect/Dockerfile for why this is a single
+# Build context is the repo root. See apps/redirect/Dockerfile for why this is a single
 # stage for now.
 FROM node:22-alpine
 

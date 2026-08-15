@@ -2,10 +2,8 @@
 
 What to do when an alert fires.
 
-**Scope.** This covers the alerts defined in `deploy/prometheus/alerts.yml` and nothing
-else. Deploy, rollback and scaling procedures belong to Phase 7c/7d, when there is a
-Kubernetes cluster to deploy to; a runbook section describing a rollout that does not exist
-yet would be fiction.
+Two halves: [alert responses](#alerts) and [operations](#operations) — deploy, rollback,
+scaling and the two failure drills.
 
 Every alert carries a `runbook:` annotation pointing at its section here. If an alert has
 no section, that is a bug in the alert.
@@ -35,6 +33,8 @@ curl localhost:8082/internal/aggregator-stats # aggregator: flushes, rows, reten
 ```
 
 ---
+
+# Alerts
 
 ## ShortlyTargetDown
 
@@ -218,3 +218,136 @@ the truth about this — it is just that nobody reads a field in a JSON response
    problem would back up the whole pipeline.
 3. If the aggregator is alive but flushing nothing, check its consumer lag on
    `clicks.enriched`. No events in means nothing to flush, and the real problem is upstream.
+
+---
+
+# Operations
+
+Everything below assumes the kind cluster from Phase 7c (`pnpm k8s:up`). D6 means there is
+no cloud environment, so "production" here is one laptop cluster — the procedures are real,
+the blast radius is not.
+
+## Deploy
+
+```powershell
+docker compose build <service>                       # 1. build
+kind load docker-image shortly-<service>:latest `    # 2. into the workers only
+     --name shortly --nodes shortly-worker,shortly-worker2
+kubectl rollout restart deployment/<service> -n shortly
+kubectl rollout status deployment/<service> -n shortly --timeout=300s
+```
+
+`imagePullPolicy: IfNotPresent` with a `:latest` tag means a `kind load` alone changes
+nothing — the kubelet already has an image by that name and will not look again. The
+`rollout restart` is what makes pods pick it up. **Tagging by commit SHA would make this
+honest**, and is the first thing to change if this were ever more than a laptop.
+
+A deploy that changes the schema runs the migration Job **first**, and separately:
+
+```powershell
+kubectl delete job -n shortly shortly-migrate --ignore-not-found
+kubectl apply -f deploy/k8s/base/migrate-job.yaml
+kubectl wait --for=condition=complete job/shortly-migrate -n shortly --timeout=300s
+```
+
+Never on app boot, and never concurrently with the rollout. The ordering rule is the usual
+one and it is not optional here: **migrations must be backwards compatible with the running
+version**, because `maxUnavailable: 0` means old and new pods serve simultaneously for the
+whole rollout. Adding a nullable column is safe; dropping one is two deploys.
+
+Rollouts are non-disruptive and this is asserted rather than assumed —
+`pnpm k8s:drain-test` runs 300 rps through a `rollout restart` with a k6 threshold of
+`rate==0` on failed requests. Last measured: 45,001 requests, 0 dropped, rollout in 9 s.
+
+## Rollback
+
+```powershell
+kubectl rollout undo deployment/<service> -n shortly
+kubectl rollout status deployment/<service> -n shortly --timeout=300s
+```
+
+`revisionHistoryLimit: 3`, so the previous three are available.
+`kubectl rollout history deployment/<service> -n shortly` lists them.
+
+**Rolling back the application does not roll back the database.** There is no down
+migration in this repo and that is deliberate — a down migration that has never been run is
+a script that does not work. If a deploy included a schema change, rolling back the code
+leaves the new schema in place, which is fine for an additive migration and is a data-loss
+incident for a destructive one. That is the actual reason for the compatibility rule above.
+
+If the rollback is because a migration itself failed: the Job has already stopped, nothing
+partial is committed (`prisma migrate deploy` is transactional per migration), and the
+previous version is still running. Fix forward.
+
+## Scaling
+
+Both scaling services are autoscaled and the replica count is **not** in their manifests —
+`kubectl apply` would otherwise reset whatever the HPA had decided on every deploy.
+
+```powershell
+kubectl get hpa -n shortly                      # what it currently thinks
+kubectl describe hpa redirect -n shortly        # and why, including its recent decisions
+```
+
+To scale manually, suspend the autoscaler first, or it will undo you within one interval:
+
+```powershell
+kubectl delete hpa -n shortly redirect
+kubectl scale deployment -n shortly redirect --replicas=4
+# ... and afterwards
+kubectl apply -f deploy/k8s/monitoring/hpa.yaml
+```
+
+**Know what the ceilings mean before raising them.**
+
+- `redirect` maxReplicas 6. The measured curve flattens well before this; adding replicas
+  past the knee buys latency, not throughput. See [BENCHMARKS.md](BENCHMARKS.md).
+- `ingest` maxReplicas 2, and this one is a trap. There are twelve partitions, so twelve
+  looks like the natural ceiling — but Phase 4 measured 4,555/s at one replica, 6,265/s at
+  two and **5,689/s at four**. Raising it lets the autoscaler respond to lag by making
+  throughput worse.
+- Each redirect pod holds a pool of 10. Six replicas is 60 connections against a Postgres
+  whose measured peak is ~25 (§17.7). Past the current ceiling, PgBouncer comes back before
+  the replica count goes up.
+
+If the HPA reports `<unknown>`: the metric pipeline is broken, not the autoscaler. Check
+`kubectl get apiservice` for the two metrics APIServices and the adapter's logs. A
+Deployment with a broken HPA holds its replica count, which is the safe failure.
+
+## Drills
+
+Two failure modes are exercised rather than assumed. Both run against the compose stack:
+
+```powershell
+pnpm bench:chaos                  # Redis, then Kafka
+pnpm bench:chaos -Only kafka
+```
+
+- **Redis down** — redirects fall through to Postgres. Slower is allowed, wrong is not.
+  Zero 5xx and zero wrong answers, or the run fails.
+- **Kafka down** — redirects must not change at all, because the click producer is a
+  synchronous push into an in-process ring buffer. The p99 threshold stays at 15 ms. What
+  moves instead is `shortly_click_events_dropped_total`, and the drill reports the delta.
+
+There is no database-failure drill. `PLAN.md` §19 marks replica chaos optional, and the
+honest reason is that Postgres being down is not survivable for cache misses and link
+creation fails closed on purpose — there is no graceful behaviour to assert.
+
+## The one-minute triage
+
+When something is wrong and it is not obvious what:
+
+```powershell
+kubectl get pods -n shortly                            # anything not Running
+kubectl get hpa -n shortly                             # <unknown> means metrics, not load
+kubectl logs -n shortly deploy/<service> --tail=100
+```
+
+and from the compose observability stack, in this order:
+
+1. `up{job=~"redirect|api|ingest|aggregator"}` — is anything not reporting?
+2. `shortly:redirect_latency:p99` broken down by `source` — cache problem or process problem?
+3. `nodejs_eventloop_lag_p99_seconds` — is the process itself blocked?
+4. `shortly_consumer_lag_messages` by partition — even lag or one hot partition?
+
+That order is not arbitrary: each step tells you whether the next one is worth looking at.

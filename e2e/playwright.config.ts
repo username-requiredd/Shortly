@@ -8,6 +8,11 @@ import { defineConfig, devices } from '@playwright/test';
  */
 export default defineConfig({
   testDir: './tests',
+  // Refuses to start until a probe click has reached the rollups. Three runs across
+  // Phases 7b and 7c failed on the lifecycle spec's ninety-second poll with nothing wrong
+  // with the system -- a cold consumer group or a benchmark's backlog, reported as a
+  // product assertion. See global-setup.ts.
+  globalSetup: './global-setup.ts',
   // The pipeline is asynchronous end to end, so an assertion that a click has landed has
   // to outlast a Kafka batch plus an aggregator flush.
   timeout: 120_000,

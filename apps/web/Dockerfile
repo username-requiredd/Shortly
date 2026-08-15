@@ -1,4 +1,4 @@
-﻿# Build context is the repo root, like every other service here.
+# Build context is the repo root, like every other service here.
 FROM node:22-alpine
 
 RUN corepack enable

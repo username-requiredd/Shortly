@@ -1,0 +1,96 @@
+# Nightly benchmark gate.
+#
+# Every scenario in bench/ declares k6 thresholds derived from a section 2 target, so this
+# job turns "the benchmarks still pass" into an assertion a machine makes rather than
+# something a person remembers to check.
+#
+# What it does NOT do is compare against yesterday's numbers, and that is deliberate. A
+# GitHub runner is a shared VM with no thermal or noisy-neighbour guarantees; a
+# run-over-run comparison on that would flag a regression on any busy afternoon and train
+# everyone to ignore the job. The thresholds are fixed budgets instead. The published
+# figures in docs/BENCHMARKS.md come from the local bench machine under the section 5
+# protocol, and this job is not trying to reproduce them.
+#
+# UNVERIFIED. Like the rest of CI in this repo, this workflow has never executed: there is
+# no remote (open item O6). It is committed because writing it down is most of the value
+# and because it will run the first time the repo is pushed -- but it should be read as a
+# statement of intent that has not been exercised, and the first run will almost certainly
+# need fixing.
+name: Nightly benchmarks
+
+on:
+  schedule:
+    # 02:00 UTC. Nothing depends on it finishing by a particular time.
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: 'Run at the knee rather than below it'
+        type: boolean
+        default: false
+
+concurrency:
+  group: nightly-benchmarks
+  cancel-in-progress: true
+
+jobs:
+  benchmarks:
+    name: k6 scenario suite
+    runs-on: ubuntu-latest
+    # The suite is five scenarios plus a chaos sweep, each a minute of load, on top of an
+    # image build and a 100k-row seed.
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build images
+        run: docker compose build
+
+      - name: Start the stack
+        run: |
+          docker compose up -d
+          # `up -d` returns when containers are created, not when they are usable. Postgres
+          # in particular is still running initdb.
+          timeout 300 bash -c 'until docker compose exec -T postgres pg_isready -U shortly -d shortly; do sleep 3; done'
+
+      - name: Migrate and seed
+        run: |
+          pnpm db:deploy
+          # Writes bench/data/codes.txt and, importantly, populates the Bloom filter and
+          # its readiness marker. Without the marker the redirect service leaves the
+          # pre-check disabled and redirect-scan.js measures a different code path.
+          pnpm seed
+
+      - name: Run the suite
+        shell: pwsh
+        run: |
+          $strict = "${{ inputs.strict }}" -eq 'true'
+          ./bench/run-suite.ps1 -Strict:$strict
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: bench/results/
+          retention-days: 30
+
+      - name: Service logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

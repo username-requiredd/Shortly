@@ -16,7 +16,7 @@
 
   The claim under test: offsets are committed only after the durable write, so a consumer
   killed mid-batch reprocesses that batch on restart, and the per-partition unique index on
-  event_id makes the reprocessing a no-op. Expected outcome is exactly N rows — not fewer
+  event_id makes the reprocessing a no-op. Expected outcome is exactly N rows -- not fewer
   (loss), not more (double counting).
 #>
 [CmdletBinding()]
