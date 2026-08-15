@@ -52,6 +52,15 @@ The knee curve shows what this buys: at 4,000 offered rps the service achieved 2
 dropped 29,769 iterations. A closed-loop test would have reported ~2,400 rps at
 comfortable latency and called it a pass.
 
+**This rule applies to the scripts that are not k6, and Phase 7b proved it the hard way.**
+`histogram-buckets.mjs` was first written with sixteen closed-loop connections because it is
+plain Node rather than k6, and D13 felt like a k6 setting. It reported a true p99 of 43.3 ms
+against a service whose p99 is a few milliseconds: an unpaced closed loop offers as much
+load as the system will take, so the sample it collects is the queue it created. Rewritten
+open-loop, the same service on the same commit measured a p50 of 0.82 ms. The script now
+also measures latency **from the moment a request was due**, not from the moment it was
+sent, so a driver that falls behind cannot hide its own delay inside the result.
+
 ## The measurement protocol
 
 1. k6 on the compose network, one scenario at a time, nothing else running.
@@ -62,15 +71,16 @@ comfortable latency and called it a pass.
 
 ## Scripts
 
-| File                   | Workload                                                                                                                             |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `redirect-baseline.js` | Uniform random over the whole key space. Worst case for a cache; used for the Phase 1 "before" number and as the cold-cache scenario |
-| `redirect-hot.js`      | Zipfian(α=1.1). The realistic workload, and what hit ratio is measured under                                                         |
-| `redirect-scan.js`     | Codes that do not exist. Exercises the Bloom filter and negative cache                                                               |
-| `chaos-redis.js`       | Zipfian load with assertions that no 5xx and no wrong answer appear                                                                  |
-| `codec.mjs`            | Short-code encode/decode microbenchmark                                                                                              |
-| `serialization.mjs`    | JSON vs msgpack for the cached payload                                                                                               |
-| `lib/zipf.js`          | Zipfian sampler shared by the load scripts                                                                                           |
+| File                    | Workload                                                                                                                                                            |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `redirect-baseline.js`  | Uniform random over the whole key space. Worst case for a cache; used for the Phase 1 "before" number and as the cold-cache scenario                                |
+| `redirect-hot.js`       | Zipfian(α=1.1). The realistic workload, and what hit ratio is measured under                                                                                        |
+| `redirect-scan.js`      | Codes that do not exist. Exercises the Bloom filter and negative cache                                                                                              |
+| `chaos-redis.js`        | Zipfian load with assertions that no 5xx and no wrong answer appear                                                                                                 |
+| `codec.mjs`             | Short-code encode/decode microbenchmark                                                                                                                             |
+| `serialization.mjs`     | JSON vs msgpack for the cached payload                                                                                                                              |
+| `lib/zipf.js`           | Zipfian sampler shared by the load scripts                                                                                                                          |
+| `histogram-buckets.mjs` | Prometheus bucket resolution: replays real redirect latencies through the default and tuned boundaries and reports the quantile-estimate error against ground truth |
 
 ## Runners
 

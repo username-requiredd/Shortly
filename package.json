@@ -35,6 +35,7 @@
     "bench:ingest": "node bench/ingest-throughput.mjs",
     "bench:analytics": "node bench/analytics-queries.mjs",
     "bench:late-events": "node bench/late-events.mjs",
+    "bench:histogram": "node bench/histogram-buckets.mjs",
     "bench:db": "node bench/db/run-all.mjs",
     "bench:db:redirect-lookup": "node bench/db/redirect-lookup.mjs",
     "bench:db:partitioning": "node bench/db/partitioning.mjs",

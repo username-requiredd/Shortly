@@ -16,7 +16,7 @@ const event = (): RawClickEvent =>
 interface SendPayload {
   topic: string;
   acks: number;
-  messages: { key: string; value: string }[];
+  messages: { key: string; value: string; headers?: Record<string, string> }[];
 }
 
 type SendMock = jest.Mock<Promise<void>, [SendPayload]>;
@@ -59,6 +59,45 @@ describe('ClickProducer', () => {
     expect(call?.acks).toBe(1);
     expect(call?.messages).toHaveLength(10);
     expect(call?.messages[0]?.key).toBe('019fc3db-0152-7fce-9314-0685781e082c');
+  });
+
+  it('captures trace headers at emit, not at flush', async () => {
+    // The distinction the whole design turns on. A batch is flushed up to 200 ms after the
+    // request that produced it ended, so asking for the trace context at send time would
+    // attribute every click to the flush timer. Two emits under different contexts must
+    // therefore produce two different traceparents on the same batch.
+    const { producer, send } = fakeProducer();
+    let current = 'a';
+    const clicks = new ClickProducer({
+      producer,
+      batchSize: 10,
+      flushIntervalMs: 10_000,
+      captureHeaders: () => ({ traceparent: current }),
+    });
+
+    clicks.emit(event());
+    current = 'b';
+    clicks.emit(event());
+    current = 'at-flush-time';
+
+    await clicks.flush();
+
+    const messages = send.mock.calls[0]?.[0].messages;
+    expect(messages?.[0]?.headers).toEqual({ traceparent: 'a' });
+    expect(messages?.[1]?.headers).toEqual({ traceparent: 'b' });
+  });
+
+  it('sends no headers key at all when nothing is tracing', async () => {
+    const { producer, send } = fakeProducer();
+    const clicks = new ClickProducer({ producer, batchSize: 10, flushIntervalMs: 10_000 });
+
+    clicks.emit(event());
+    await clicks.flush();
+
+    const message = send.mock.calls[0]?.[0].messages[0];
+    expect(message).toBeDefined();
+    // Not `headers: undefined` — kafkajs would still serialise a header block for it.
+    expect(message !== undefined && 'headers' in message).toBe(false);
   });
 
   it('drops the oldest rather than blocking when the buffer is full', () => {

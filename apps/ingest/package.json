@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@shortly/events": "workspace:*",
+    "@shortly/observability": "workspace:*",
     "ioredis": "^5.4.2",
     "kafkajs": "^2.2.4",
     "maxmind": "^4.3.24",

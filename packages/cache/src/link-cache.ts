@@ -47,6 +47,24 @@ interface Envelope {
 
 type L1Entry = { kind: 'hit'; link: CachedLink } | { kind: 'miss' };
 
+/**
+ * Which layer answered a resolve.
+ *
+ * Reported per call rather than inferred from the stats counters, because the counters
+ * cannot be differenced safely: `resolve` awaits, so several requests are in flight at any
+ * moment and a before/after delta around one of them attributes another request's work.
+ * The redirect histogram is labelled with this, and an unlabelled latency histogram over a
+ * layered cache is close to useless — a 40 ms p99 means one thing if it is a database read
+ * and something entirely different if it is an L1 hit.
+ */
+export type ResolveSource =
+  'l1' | 'l1_negative' | 'l2' | 'l2_stale' | 'l2_negative' | 'bloom' | 'db' | 'db_miss';
+
+export interface ResolveResult {
+  link: CachedLink | null;
+  source: ResolveSource;
+}
+
 export interface CacheStats {
   resolves: number;
   l1Hits: number;
@@ -163,16 +181,20 @@ export class LinkCache {
   }
 
   async resolve(code: string): Promise<CachedLink | null> {
+    return (await this.resolveWithSource(code)).link;
+  }
+
+  async resolveWithSource(code: string): Promise<ResolveResult> {
     this.stats.resolves += 1;
 
     const l1 = this.l1Enabled ? this.l1.get(code) : undefined;
     if (l1 !== undefined) {
       if (l1.kind === 'miss') {
         this.stats.l1Negatives += 1;
-        return null;
+        return { link: null, source: 'l1_negative' };
       }
       this.stats.l1Hits += 1;
-      return l1.link;
+      return { link: l1.link, source: 'l1' };
     }
 
     const fromL2 = await this.readL2(code);
@@ -183,7 +205,7 @@ export class LinkCache {
     if (await this.definitelyAbsent(code)) {
       this.stats.bloomRejects += 1;
       await this.rememberMiss(code);
-      return null;
+      return { link: null, source: 'bloom' };
     }
 
     // Singleflight wraps only the load, so N concurrent misses for one code produce one
@@ -197,16 +219,16 @@ export class LinkCache {
     if (link === null) {
       this.stats.dbMisses += 1;
       await this.rememberMiss(code);
-      return null;
+      return { link: null, source: 'db_miss' };
     }
 
     this.stats.dbHits += 1;
     await this.store(code, link);
-    return link;
+    return { link, source: 'db' };
   }
 
   /** Returns 'absent' to mean "L2 had nothing to say", distinct from a cached null. */
-  private async readL2(code: string): Promise<CachedLink | null | 'absent'> {
+  private async readL2(code: string): Promise<ResolveResult | 'absent'> {
     if (this.redis === null) return 'absent';
 
     let raw: string | null;
@@ -222,7 +244,7 @@ export class LinkCache {
     if (raw === NEGATIVE_MARKER) {
       this.stats.l2Negatives += 1;
       if (this.l1Enabled) this.l1.set(code, { kind: 'miss' });
-      return null;
+      return { link: null, source: 'l2_negative' };
     }
 
     const envelope = parseEnvelope(raw);
@@ -240,11 +262,11 @@ export class LinkCache {
       // wait for the database — is precisely the latency spike SWR exists to remove.
       this.stats.l2Stale += 1;
       this.revalidate(code);
-    } else {
-      this.stats.l2Hits += 1;
+      return { link: envelope.link, source: 'l2_stale' };
     }
 
-    return envelope.link;
+    this.stats.l2Hits += 1;
+    return { link: envelope.link, source: 'l2' };
   }
 
   /**

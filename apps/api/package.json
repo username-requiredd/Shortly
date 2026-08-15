@@ -18,6 +18,7 @@
     "@shortly/cache": "workspace:*",
     "@shortly/core": "workspace:*",
     "@shortly/db": "workspace:*",
+    "@shortly/observability": "workspace:*",
     "fastify": "^5.2.1",
     "ioredis": "^5.4.2",
     "minio": "^8.0.7",

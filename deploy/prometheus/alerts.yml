@@ -1,0 +1,163 @@
+﻿# The five alerts brief Â§18 asks for, plus the one that catches the case where none of the
+# other five can fire because nothing is reporting.
+#
+# Every `for:` here is a deliberate choice about what a transient version of the condition
+# means. A cache hit ratio that dips for thirty seconds during a deploy is a deploy; one
+# that stays down for ten minutes is a broken cache.
+
+groups:
+  - name: shortly-hot-path
+    interval: 15s
+    rules:
+      - alert: ShortlyCacheHitRatioLow
+        # The traffic guard is not decoration: on an idle stack the ratio is 0/0, which in
+        # PromQL is NaN, and NaN < 0.9 is false â€” so this would not fire, it would simply
+        # be undefined. Requiring real traffic makes the alert mean what it says.
+        expr: shortly:cache_hit_ratio:rate5m < 0.90 and shortly:resolves:rate5m > 10
+        for: 10m
+        labels:
+          severity: warning
+          # Matches the scrape job that owns it, so ShortlyTargetDown can inhibit it: a
+          # service that is not reporting cannot report a meaningful cache hit ratio.
+          component: redirect
+        annotations:
+          summary: 'Cache hit ratio {{ $value | humanizePercentage }} on {{ $labels.service }}'
+          description: >-
+            Under 90% for ten minutes with live traffic. Every miss is a Postgres query on
+            the redirect path. Check whether Redis is reachable
+            (shortly_cache_redis_errors_total), whether the Bloom pre-check latched off
+            (shortly_cache_bloom_active), or whether the workload turned over.
+          runbook: docs/RUNBOOK.md#shortlycachehitratiolow
+
+      - alert: ShortlyRedirectLatencyHigh
+        # 50 ms, not Â§2's 15 ms target. The target is what the service should do; the alert
+        # is what warrants waking someone. A p99 sitting three times over target is a
+        # regression to fix in daylight, and paging on it teaches people to ignore the page.
+        expr: shortly:redirect_latency:p99 > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          component: redirect
+        annotations:
+          summary: 'Redirect p99 {{ $value | humanizeDuration }}'
+          description: >-
+            Over 50 ms for five minutes. Break it down by the `source` label: high p99 on
+            source="db" is a cache problem, on source="l1" it is the process itself â€” check
+            nodejs_eventloop_lag_p99_seconds before anything else.
+          runbook: docs/RUNBOOK.md#shortlyredirectlatencyhigh
+
+      - alert: ShortlyClickEventsDropped
+        # No `for`. The ring buffer drops only when the flusher cannot keep up with the
+        # redirect path, which means analytics data is being lost right now and the amount
+        # lost grows for as long as the condition lasts.
+        expr: increase(shortly_click_events_dropped_total[5m]) > 0
+        labels:
+          severity: warning
+          # The ring buffer lives in the redirect service, not in the consumers.
+          component: redirect
+        annotations:
+          summary: '{{ $value | printf "%.0f" }} click events dropped in five minutes'
+          description: >-
+            The in-process ring buffer is full and discarding oldest-first. This is the
+            designed behaviour â€” redirects keep working â€” but the events are gone. Check
+            the broker and shortly_click_flush_failures_total.
+          runbook: docs/RUNBOOK.md#shortlyclickeventsdropped
+
+  - name: shortly-pipeline
+    interval: 15s
+    rules:
+      - alert: ShortlyConsumerLagHigh
+        expr: shortly:consumer_lag:total > 10000
+        for: 10m
+        labels:
+          severity: warning
+          # Templated from the series, because this rule covers both consumers and the
+          # inhibition against ShortlyTargetDown is only correct if it names the right one.
+          component: '{{ $labels.service }}'
+        annotations:
+          summary: '{{ $labels.group }} is {{ $value | printf "%.0f" }} messages behind on {{ $labels.topic }}'
+          description: >-
+            Ten minutes over ten thousand. Lag spread evenly across partitions is a consumer
+            that is simply too slow; lag concentrated on one partition is a hot key or a
+            stuck assignment. Look at shortly_consumer_lag_messages by partition before
+            scaling anything.
+          runbook: docs/RUNBOOK.md#shortlyconsumerlaghigh
+
+      - alert: ShortlyDlqNonEmpty
+        expr: increase(shortly_ingest_dlq_total[15m]) > 0
+        labels:
+          severity: warning
+          component: ingest
+        annotations:
+          summary: '{{ $value | printf "%.0f" }} messages dead-lettered ({{ $labels.reason }})'
+          description: >-
+            A message the consumer cannot parse. reason="schema" during a deploy is a
+            producer rolled out ahead of its consumers and usually resolves itself;
+            reason="malformed_json" is a bug. Replay with `pnpm dlq:replay`.
+          runbook: docs/RUNBOOK.md#shortlydlqnonempty
+
+      - alert: ShortlyIngestWriteErrors
+        expr: increase(shortly_ingest_write_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: ingest
+        annotations:
+          summary: 'Ingest batch writes are failing on {{ $labels.instance }}'
+          description: >-
+            Offsets are not being committed, so the batch will be redelivered â€” the pipeline
+            is at-least-once and the insert is idempotent, so this is not data loss yet. It
+            becomes data loss when Kafka retention passes. Check Postgres.
+          runbook: docs/RUNBOOK.md#shortlyingestwriteerrors
+
+      - alert: ShortlyAnalyticsStale
+        # Â§2 asks for events visible within 5 s p95. A minute means the aggregator has
+        # stopped flushing, and every analytics response is quietly serving old numbers
+        # with an honest data_freshness_seconds nobody is reading.
+        #
+        # The two guards are not defensive programming, they are a bug fix, and the first
+        # version of this rule had neither.
+        #
+        # The aggregator only flushes when it has something to flush, so on an idle stack
+        # `shortly_data_freshness_seconds` climbs without bound: the first quiet stack this
+        # rule saw reported the rollups as 186 seconds stale while the pipeline was working
+        # perfectly. Guarding on "ingest is still writing" was the obvious fix and it was
+        # also wrong â€” a single click four minutes ago keeps a 5 m rate above zero long
+        # after the aggregator has correctly finished with it.
+        #
+        # The condition actually worth paging on is narrower than "the data is old": it is
+        # *ingest is writing, the aggregator is folding nothing, and the rollups are old*.
+        # All three, or it is describing a quiet afternoon.
+        #
+        # `sum(rate(...))` reduces to a label-less instant vector, so `and on()` with no
+        # labels is the correct join between series from two different services.
+        expr: |
+          shortly_data_freshness_seconds > 60
+          and on() (sum(rate(shortly_aggregator_events_total[5m])) == 0)
+          and on() (sum(rate(shortly_ingest_events_total{result="inserted"}[5m])) > 0)
+        for: 5m
+        labels:
+          severity: warning
+          component: aggregator
+        annotations:
+          summary: 'Rollups are {{ $value | humanizeDuration }} stale'
+          runbook: docs/RUNBOOK.md#shortlyanalyticsstale
+
+  - name: shortly-availability
+    interval: 15s
+    rules:
+      - alert: ShortlyTargetDown
+        # The alert that makes the others trustworthy. Without it, "no alerts firing" and
+        # "nothing is reporting metrics" look identical on a dashboard.
+        expr: up{job=~"redirect|api|ingest|aggregator"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          # The scrape job name, which every other alert's `component` is aligned to. This
+          # is what makes Alertmanager's inhibit rule work: without it the label is absent
+          # here, `equal: ['component']` matches only other alerts that also lack it, and
+          # the inhibition silently applies to nothing.
+          component: '{{ $labels.job }}'
+        annotations:
+          summary: '{{ $labels.job }} target {{ $labels.instance }} is not being scraped'
+          runbook: docs/RUNBOOK.md#shortlytargetdown

@@ -1,6 +1,18 @@
+// First import, and it has to stay first. The OpenTelemetry instrumentations patch `pg`,
+// `ioredis` and `kafkajs` as they are required, so anything that pulls those modules in
+// before this line is loaded unpatched and produces no spans for the rest of the process's
+// life. See packages/observability/src/bootstrap.ts.
+import { tracing } from '@shortly/observability/bootstrap';
 import { verify as verifyArgon2 } from '@node-rs/argon2';
 import { LinkCache, LocalRateLimiter, createRedis, subscribeToInvalidations } from '@shortly/cache';
 import { ClickProducer, createRawClickEvent } from '@shortly/events';
+import {
+  CounterBridge,
+  SampledLogger,
+  createHotPathMetrics,
+  createRegistry,
+  currentTraceHeaders,
+} from '@shortly/observability';
 import { Kafka, logLevel } from 'kafkajs';
 import type { Producer } from 'kafkajs';
 import { parseEnv, parseTrustProxy } from './config';
@@ -11,6 +23,13 @@ async function bootstrap(): Promise<void> {
   const env = parseEnv(process.env);
   const pool = createPool(env.DATABASE_URL, env.REDIRECT_DB_POOL_SIZE);
   const links = new LinkRepository(pool);
+
+  const registry = createRegistry({ service: 'redirect' });
+  const metrics = createHotPathMetrics(registry);
+  const logger = new SampledLogger({
+    sampleEvery: env.REDIRECT_LOG_SAMPLE_EVERY,
+    onSuppressed: () => metrics.logSuppressed.inc(),
+  });
 
   const log = (message: string): void => {
     process.stderr.write(`${message}\n`);
@@ -82,6 +101,9 @@ async function bootstrap(): Promise<void> {
       capacity: env.CLICK_BUFFER_CAPACITY,
       batchSize: env.CLICK_BATCH_SIZE,
       flushIntervalMs: env.CLICK_FLUSH_INTERVAL_MS,
+      // Captured inside the request, not at flush time. This is the whole mechanism that
+      // makes redirect -> ingest -> aggregate a single trace; see propagation.ts.
+      captureHeaders: currentTraceHeaders,
       onError: log,
     });
 
@@ -98,8 +120,47 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  // One bridge per bridged counter, each remembering the total it last published. See
+  // CounterBridge for why these are counters rather than the gauges they look like.
+  const cacheEvents = new CounterBridge(metrics.cacheEvents);
+  const redisErrors = new CounterBridge(metrics.redisErrors);
+  const clicksProduced = new CounterBridge(metrics.clicksProduced);
+  const clicksDropped = new CounterBridge(metrics.clicksDropped);
+  const clickFlushFailures = new CounterBridge(metrics.clickFlushFailures);
+
+  const refreshBridged = (): void => {
+    const cacheStats = cache.stats;
+
+    cacheEvents.observe({ layer: 'l1', result: 'hit' }, cacheStats.l1Hits);
+    cacheEvents.observe({ layer: 'l1', result: 'negative' }, cacheStats.l1Negatives);
+    cacheEvents.observe({ layer: 'l2', result: 'hit' }, cacheStats.l2Hits);
+    cacheEvents.observe({ layer: 'l2', result: 'negative' }, cacheStats.l2Negatives);
+    cacheEvents.observe({ layer: 'l2', result: 'stale' }, cacheStats.l2Stale);
+    cacheEvents.observe({ layer: 'bloom', result: 'reject' }, cacheStats.bloomRejects);
+    cacheEvents.observe({ layer: 'db', result: 'hit' }, cacheStats.dbHits);
+    cacheEvents.observe({ layer: 'db', result: 'miss' }, cacheStats.dbMisses);
+    cacheEvents.observe({ layer: 'db', result: 'query' }, cacheStats.dbQueries);
+    cacheEvents.observe({ layer: 'db', result: 'revalidation' }, cacheStats.revalidations);
+    redisErrors.observe({}, cacheStats.redisErrors);
+
+    metrics.cacheHitRatio.set(cache.hitRatio);
+    metrics.bloomActive.set(cache.bloomActive ? 1 : 0);
+
+    if (clicks !== null) {
+      const clickStats = clicks.stats;
+      metrics.clickBuffer.set(clickStats.buffered);
+      clicksProduced.observe({}, clickStats.producedTotal);
+      clicksDropped.observe({}, clickStats.droppedTotal);
+      clickFlushFailures.observe({}, clickStats.flushFailures);
+    }
+  };
+
   const server = buildServer({
-    resolve: (code) => cache.resolve(code),
+    metrics,
+    registry,
+    refreshBridged,
+    logger,
+    resolve: (code) => cache.resolveWithSource(code),
     consumeClick: (linkId, maxClicks) => cache.consumeClick(linkId, maxClicks),
     verifyPassword: async (code, password) => {
       const hash = await links.passwordHash(code);
@@ -162,6 +223,9 @@ async function bootstrap(): Promise<void> {
         await links.close();
         redis?.disconnect();
         subscriber?.disconnect();
+        // Last: the batch span processor holds up to two seconds of spans, and shutting it
+        // down first would discard the spans describing the shutdown itself.
+        await tracing?.shutdown();
       } catch (error) {
         process.stderr.write(`shutdown error: ${describe(error)}\n`);
       } finally {

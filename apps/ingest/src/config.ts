@@ -28,6 +28,15 @@ const envSchema = z.object({
 
   /** Health/metrics endpoint. */
   INGEST_PORT: z.coerce.number().int().min(1).max(65535).default(8081),
+
+  /**
+   * How often to ask the broker for consumer lag.
+   *
+   * Two admin round trips per poll, so this is not free, and it is deliberately slower
+   * than the 15 s Prometheus scrape: lag is a trend, and sampling it faster than the
+   * consumer can meaningfully change it buys nothing but broker traffic.
+   */
+  INGEST_LAG_POLL_INTERVAL_MS: z.coerce.number().int().min(1_000).default(15_000),
 });
 
 export type IngestEnv = Readonly<z.infer<typeof envSchema>>;

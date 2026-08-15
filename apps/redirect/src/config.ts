@@ -84,6 +84,18 @@ const envSchema = z.object({
     .string()
     .default('true')
     .transform((value) => value !== 'false'),
+
+  /**
+   * Write one redirect log line in every N.
+   *
+   * The default is not a compromise between "some logging" and "not too much": at the
+   * measured ceiling of ~2,900 rps a per-request line is roughly three thousand
+   * synchronous writes a second to a pipe whose reader we do not control, and a blocked
+   * write blocks the event loop. 1,000 gives a line every few seconds under load and
+   * every request under manual testing, which is the shape you actually want. Set to 1 to
+   * log everything while debugging.
+   */
+  REDIRECT_LOG_SAMPLE_EVERY: z.coerce.number().int().min(1).default(1_000),
 });
 
 /** Fastify's trustProxy takes several shapes; the env var is always a string. */

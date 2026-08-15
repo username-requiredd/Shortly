@@ -183,6 +183,50 @@ and filtered straight out of the analytics, because it sent a Chrome user-agent 
 `Accept-Language` header — exactly what an API client spoofing a UA string looks like. The
 classifier was right; the test was faking a browser badly.
 
+## Seeing what it is doing
+
+```bash
+docker compose --profile obs up -d
+```
+
+Grafana on :3003 (two committed dashboards, "hot path" and "pipeline"), Prometheus on
+:9090, Alertmanager on :9093, Jaeger on :16686. Metrics need none of it — every service
+exposes `/metrics` unconditionally — and tracing stays off until
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+
+Two things here are worth more than the dashboards.
+
+**The latency histogram is labelled with the cache layer that answered.** A p99 of 40 ms is
+unremarkable for a database read and an emergency for an in-process cache hit, and a single
+unlabelled line cannot tell you which you are looking at. `source="l1" | "l2" | "l2_stale" |
+"bloom" | "db"` can, and the runbook's first instruction for a latency alert is to break the
+quantile down by it.
+
+**A click is one trace across three services.** The redirect service cannot produce to Kafka
+during a request — it pushes to a ring buffer and a timer flushes a batch up to 200 ms later
+— so automatic instrumentation parents every click to the flush timer. The W3C context is
+captured inside the request instead and carried with the buffered event:
+
+```
+shortly-redirect    GET /:code        root                1,386 µs
+shortly-ingest      click.ingest      parent = GET /:code    48,072 µs
+shortly-aggregator  click.aggregate   parent = GET /:code        14 µs
+```
+
+The aggregator's parent is the redirect, not ingest: a trace should show what caused what,
+not how many hops the pipeline happens to have.
+[ADR 0012](docs/adr/0012-trace-context-captured-at-emit.md) has the full argument, including
+the run where the automatic kafkajs instrumentation quietly overwrote the header and proved
+the point from the other direction.
+
+The histogram buckets are tuned rather than default, and that claim is measured:
+`histogram_quantile` error at the p99 drops from 6.4% to **0.9%**, and at the median from
+218.6% to **0.2%**, for five extra buckets. Tracing is not free either — the redirect p99 is
+11.3 ms with tracing off, 21.7 ms at the committed 5% sampling, and 32.2 ms at 100%. Both
+tables are in [BENCHMARKS.md](docs/BENCHMARKS.md#phase-7b--what-observability-costs-and-what-the-buckets-buy);
+[observability.md](docs/observability.md) explains the design and
+[RUNBOOK.md](docs/RUNBOOK.md) says what to do when an alert fires.
+
 ## Quickstart
 
 Requires **Node 22**, **pnpm 9**, and **Docker**.
@@ -214,11 +258,13 @@ apps/
   api/         NestJS control plane on the Fastify adapter — links CRUD
   redirect/    Standalone Fastify. The hot path. No Prisma, no Nest, raw SQL
 packages/
-  core/        Short code codec, alias/URL validation, blocklist. Pure, no I/O
-  db/          Prisma schema, migrations, SQL that Prisma cannot express
-bench/         k6 scripts and the measurement protocol
+  core/           Short code codec, alias/URL validation, blocklist. Pure, no I/O
+  db/             Prisma schema, migrations, SQL that Prisma cannot express
+  observability/  Metric definitions, tuned buckets, OTel bootstrap, Kafka propagation
+bench/            k6 scripts and the measurement protocol
+deploy/           Prometheus rules, Alertmanager routing, Grafana provisioning + dashboards
 docs/
-  adr/         Architecture decision records
+  adr/            Architecture decision records
 ```
 
 Apps and packages arrive in the phase that needs them, not before. `PLAN.md` tracks

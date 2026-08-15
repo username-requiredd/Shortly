@@ -22,6 +22,7 @@ Use [`0000-template.md`](0000-template.md) as the starting point.
 | [0008](0008-postgres-rollups-over-clickhouse.md) | Postgres rollups, not ClickHouse                 | accepted | 5     |
 | [0010](0010-sha256-for-api-keys-not-argon2.md)   | sha256 for API keys, not argon2                  | accepted | 6     |
 | [0011](0011-id-allocation-moves-to-postgres.md)  | Id allocation moves to a Postgres sequence       | accepted | 6     |
+| [0012](0012-trace-context-captured-at-emit.md)   | Trace context captured at emit, not at produce   | accepted | 7b    |
 
 [0011](0011-id-allocation-moves-to-postgres.md) amends the storage half of
 [0001](0001-shortcode-strategy.md); the rest of 0001 stands.

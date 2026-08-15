@@ -1,0 +1,15 @@
+apiVersion: 1
+
+providers:
+  - name: shortly
+    type: file
+    # Dashboards are files in the repo, not objects edited in the UI. `allowUiUpdates:
+    # false` makes that literal: a change made in Grafana cannot be saved, so the JSON on
+    # disk is always what is running. A dashboard that only exists in someone's Grafana
+    # volume is a dashboard that disappears with `docker compose down -v`.
+    allowUiUpdates: false
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

@@ -1,4 +1,14 @@
+// First import, and it has to stay first — see packages/observability/src/bootstrap.ts.
+import { tracing } from '@shortly/observability/bootstrap';
 import { createServer } from 'node:http';
+import {
+  ConsumerLagPoller,
+  createConsumerLagGauge,
+  createIngestMetrics,
+  createRegistry,
+  serveMetrics,
+} from '@shortly/observability';
+import { TOPICS } from '@shortly/events';
 import Redis from 'ioredis';
 import { Kafka, logLevel } from 'kafkajs';
 import { Pool } from 'pg';
@@ -75,21 +85,43 @@ async function bootstrap(): Promise<void> {
   });
   await consumer.connect();
 
+  const registry = createRegistry({ service: 'ingest' });
+  const metrics = createIngestMetrics(registry);
+  const lagGauge = createConsumerLagGauge(registry);
+
   const ingest = new IngestConsumer({
     consumer,
     producer,
     writer,
     enricher,
     deduplicator,
+    metrics,
     onError: warn,
   });
   await ingest.start();
+
+  // Outstanding since Phase 4, where it was listed and deferred for want of anywhere to
+  // put the number. It is also what 7c's ingest HPA scales on.
+  const lag = new ConsumerLagPoller({
+    admin,
+    groupId: env.INGEST_GROUP_ID,
+    topic: TOPICS.raw,
+    gauge: lagGauge,
+    intervalMs: env.INGEST_LAG_POLL_INTERVAL_MS,
+    onError: warn,
+  });
+  lag.start();
 
   log(`ingest consuming as group ${env.INGEST_GROUP_ID}`);
 
   // A tiny health and stats endpoint. Not Fastify: this service has no request path
   // worth a framework, and the fewer things in it the better.
   const health = createServer((request, response) => {
+    if (request.url === '/metrics') {
+      void serveMetrics(registry, request, response);
+      return;
+    }
+
     if (request.url === '/health/live') {
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(
@@ -130,6 +162,8 @@ async function bootstrap(): Promise<void> {
     void (async () => {
       log(`\n${signal} received, stopping consumer`);
       try {
+        // Before the admin client it polls through.
+        lag.stop();
         // Disconnecting the consumer waits for the in-flight batch handler to return, so
         // whatever is mid-write finishes and commits before the process exits.
         await consumer.disconnect();
@@ -138,6 +172,7 @@ async function bootstrap(): Promise<void> {
         health.close();
         await pool.end();
         redis?.disconnect();
+        await tracing?.shutdown();
       } catch (error) {
         warn(`shutdown error: ${describe(error)}`);
       } finally {

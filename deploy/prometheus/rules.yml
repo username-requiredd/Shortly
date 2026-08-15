@@ -1,0 +1,57 @@
+# Recording rules.
+#
+# These exist because two of the numbers this project cares most about are wrong if taken
+# the obvious way, and an alert built on a wrong number is worse than no alert.
+
+groups:
+  - name: shortly-recording
+    interval: 15s
+    rules:
+      # The windowed cache hit ratio.
+      #
+      # `shortly_cache_hit_ratio` is also exported, and it is NOT what this uses. That gauge
+      # is cumulative since process start: it begins at 0 on every deploy and climbs, so an
+      # alert on it fires on every restart and then stops being sensitive to anything at
+      # all once a process has been up for a day — a total outage of the cache would take
+      # hours to drag a lifetime average below the threshold. The lifetime figure is kept
+      # because it is what /internal/cache-stats reports and what the Phase 2 four-row table
+      # measured; it is the wrong input for alerting.
+      #
+      # Derived from the counters instead: everything that was not answered by Postgres,
+      # over everything that was resolved. `query` and `revalidation` are excluded from the
+      # denominator because they count work, not resolves — a background revalidation is a
+      # database query that no request was waiting on.
+      - record: shortly:cache_hit_ratio:rate5m
+        expr: |
+          1 - (
+            sum by (service) (rate(shortly_cache_events_total{layer="db", result=~"hit|miss"}[5m]))
+            /
+            sum by (service) (rate(shortly_cache_events_total{result!~"query|revalidation"}[5m]))
+          )
+
+      # Resolves per second, used as a traffic guard. Without it, the hit-ratio alert fires
+      # on an idle stack, where the ratio is 0/0 and any threshold comparison is noise.
+      - record: shortly:resolves:rate5m
+        expr: sum by (service) (rate(shortly_cache_events_total{result!~"query|revalidation"}[5m]))
+
+      # Redirect quantiles, over successful redirects only.
+      #
+      # Unfiltered, these mix in 404s from scanner traffic, which are answered from the
+      # negative cache or the Bloom filter and are much faster than a real redirect. A
+      # keyspace scan would therefore *improve* the reported p99 while the service got
+      # worse. §2's target is about redirects, so the quantile is about redirects.
+      - record: shortly:redirect_latency:p50
+        expr: |
+          histogram_quantile(
+            0.50,
+            sum by (le) (rate(shortly_redirect_duration_seconds_bucket{outcome="redirect"}[5m]))
+          )
+      - record: shortly:redirect_latency:p99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(shortly_redirect_duration_seconds_bucket{outcome="redirect"}[5m]))
+          )
+
+      - record: shortly:consumer_lag:total
+        expr: sum by (service, group, topic) (shortly_consumer_lag_messages)

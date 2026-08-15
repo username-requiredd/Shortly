@@ -8,6 +8,8 @@ export {
   type CacheStats,
   type CachedLink,
   type LinkCacheOptions,
+  type ResolveResult,
+  type ResolveSource,
 } from './link-cache';
 export { LinkCacheWriter, type LinkCacheWriterOptions } from './link-cache-writer';
 export {

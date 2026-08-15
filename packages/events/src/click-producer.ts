@@ -21,7 +21,24 @@ export interface ClickProducerOptions {
    * are across a network.
    */
   compression?: CompressionTypes;
+  /**
+   * Called synchronously inside `emit`, and the reason it is a callback rather than a
+   * dependency: the trace context that matters belongs to the *request*, and by the time
+   * a batch is flushed that request finished milliseconds ago. Capturing at emit and
+   * carrying the headers with the buffered event is what makes a click event part of the
+   * same trace as the redirect that produced it.
+   *
+   * Injected rather than imported so this package keeps no OpenTelemetry dependency; the
+   * redirect service passes `currentTraceHeaders` from @shortly/observability.
+   */
+  captureHeaders?: () => Record<string, string> | undefined;
   onError?: (message: string) => void;
+}
+
+/** An event plus the trace context observed when it was emitted. */
+interface BufferedClick {
+  event: RawClickEvent;
+  headers: Record<string, string> | undefined;
 }
 
 export interface ClickProducerStats {
@@ -40,10 +57,11 @@ export interface ClickProducerStats {
  */
 export class ClickProducer {
   private readonly producer: Producer;
-  private readonly buffer: RingBuffer<RawClickEvent>;
+  private readonly buffer: RingBuffer<BufferedClick>;
   private readonly batchSize: number;
   private readonly flushIntervalMs: number;
   private readonly compression: CompressionTypes;
+  private readonly captureHeaders: () => Record<string, string> | undefined;
   private readonly onError: (message: string) => void;
 
   private timer: NodeJS.Timeout | null = null;
@@ -58,13 +76,15 @@ export class ClickProducer {
     batchSize = 500,
     flushIntervalMs = 200,
     compression = CompressionTypes.None,
+    captureHeaders,
     onError,
   }: ClickProducerOptions) {
     this.producer = producer;
-    this.buffer = new RingBuffer<RawClickEvent>(capacity);
+    this.buffer = new RingBuffer<BufferedClick>(capacity);
     this.batchSize = batchSize;
     this.flushIntervalMs = flushIntervalMs;
     this.compression = compression;
+    this.captureHeaders = captureHeaders ?? ((): undefined => undefined);
     this.onError = onError ?? (() => undefined);
   }
 
@@ -95,7 +115,7 @@ export class ClickProducer {
   emit(event: RawClickEvent): void {
     if (!this.accepting) return;
 
-    this.buffer.push(event);
+    this.buffer.push({ event, headers: this.captureHeaders() });
 
     // Flush early when a batch has accumulated, rather than waiting out the interval.
     // Still fire-and-forget: the caller is not awaiting this.
@@ -124,10 +144,13 @@ export class ClickProducer {
           // durability guarantee that a dropped click does not warrant.
           acks: 1,
           compression: this.compression,
-          messages: batch.map((event) => ({
+          messages: batch.map((buffered) => ({
             // Keyed by link so every event for one link lands on one partition.
-            key: event.linkId,
-            value: JSON.stringify(event),
+            key: buffered.event.linkId,
+            value: JSON.stringify(buffered.event),
+            // W3C trace context, captured in the request that caused this click rather
+            // than here. See ClickProducerOptions.captureHeaders.
+            ...(buffered.headers === undefined ? {} : { headers: buffered.headers }),
           })),
         });
 

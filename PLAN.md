@@ -4,9 +4,9 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 7a (database optimization) complete, and the container builds that 7c
-depends on are unblocked. Next up: the observability half of 7b — OTel, Prometheus, Grafana,
-alerts — then 7c — Kubernetes, then 7d — load tests and docs.
+**Status:** Phase 7b complete — container builds unblocked, and metrics, tracing,
+dashboards and alerting all landed and verified against the containerised stack. Next up:
+7c — Kubernetes, then 7d — load tests and docs.
 
 Phase 7 was split into four slices at the start of the 7a session: it carries ~15 top-level
 items, a 17-item §17 checklist, a 4-item §19 checklist and three documents, which is not one
@@ -332,7 +332,7 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
 - [x] `click_events` RANGE-partitioned monthly; partition pre-creation on boot and every 6 h
 - [x] Backpressure — inherent in `eachBatch`: kafkajs does not fetch again until the handler returns, so a slow database throttles consumption directly
 - [x] DLQ + `pnpm dlq:replay` (dry run by default, `--since`, `--commit`)
-- [ ] Consumer lag metric + alert rule — **not done**, needs the Prometheus work in Phase 7
+- [x] Consumer lag metric + alert rule — **done in Phase 7b**, per group/topic/partition
 - [x] Test: zero loss on SIGTERM; duplicate replay changes nothing
 - [ ] `kill -9` redelivery test — **not done**, see deviations
 - [x] `docs/privacy.md`
@@ -374,7 +374,7 @@ client in `postinstall` and making `lint` a turbo task with the same `^build` de
   machinery for it (at-least-once, offsets after write, idempotent insert) is in place and
   the duplicate-replay test exercises the same code path, but the specific scenario was not
   run. Carried to Phase 5.
-- **No consumer-lag metric.** Needs Prometheus, which is Phase 7.
+- **~~No consumer-lag metric.~~ Landed in Phase 7b**, per group, topic and partition.
 - **Geo returns nulls for real traffic.** Only MaxMind's MIT-licensed test database is
   checked in; GeoLite2 needs a free MaxMind account (open item O2).
 - **Raw IPs live in `clicks.raw` for 24 hours.** Geo enrichment needs the address and
@@ -451,7 +451,8 @@ endpoints inside 200 ms p95, `/me/stats` is not.
   handed Fastify an async generator, which it rejects at request time with "payload of
   invalid type" — it needed `Readable.from`. The controller also declared `exportCsv` as
   `async` with nothing to await. Both were in code written but never run.
-- **Consumer lag metric still not done** — still needs Prometheus, still Phase 7.
+- **~~Consumer lag metric still not done~~ — landed in Phase 7b**, two phases after it was
+  first listed.
 
 ## Phase 6 — Dashboard + QR
 
@@ -567,19 +568,45 @@ is believed to be broken.
   the first spec waits on Kafka consumer-group rebalance plus an aggregator flush. It passes
   in ~10 s once warm. A cold-start budget belongs in the §19 CI wiring.
 
-### Phase 7b (observability), 7c, 7d — remaining
+### Phase 7b, second half — observability ✅
+
+- [x] `packages/observability`: prom-client registry (`shortly_*`, D2), tuned buckets, OTel
+      bootstrap, Kafka context propagation, sampled logger, consumer-lag poller
+- [x] Full OTel tracing, context propagated **through Kafka headers** (redirect → produce →
+      ingest → aggregate), verified as one trace across three services
+- [x] Tuned histogram buckets — **measured**, not asserted: `bench/histogram-buckets.mjs`
+- [x] Sampled redirect logging, with the suppressed count exported
+- [x] **Carried from Phase 4, deferred again in Phase 5:** consumer lag metric + alert rule
+- [x] Grafana dashboards committed as JSON: "hot path" + "pipeline", provisioned read-only
+- [x] Alerts: hit ratio < 90%, lag > 10k, p99 > 50 ms, DLQ non-empty, drops > 0 — plus
+      write errors, analytics staleness and target-down
+- [x] Prometheus + Alertmanager + Grafana + Jaeger in compose, behind an `obs` profile
+- [x] `docs/observability.md`, `docs/RUNBOOK.md` (alert responses), ADR 0012
+
+**Verified:**
+
+| Check                    | Result                                                                                                   |
+| ------------------------ | -------------------------------------------------------------------------------------------------------- |
+| Tests                    | 303 pass (93 core, 46 cache, 30 observability, 37 redirect, 27 api, 27 ingest, 26 aggregator, 17 events) |
+| Scrape targets           | 5 of 5 `up`, including both DNS-discovered consumers                                                     |
+| Rules loaded             | 5 recording + 8 alerting, all `health=ok`                                                                |
+| Metric families exported | 27 `shortly_*` across four services                                                                      |
+| Dashboard queries        | 41 of 41 resolve; 3 return empty because the event they count has not happened                           |
+| Alert path               | aggregator stopped → `ShortlyTargetDown` fired → reached Alertmanager → cleared on recovery              |
+| Trace across services    | one trace: `GET /:code` → `click.ingest` → `click.aggregate`, both parented to the redirect              |
+| Bucket tuning            | p99 estimate error 6.4% → **0.9%**, p50 218.6% → **0.2%**                                                |
+| Tracing overhead         | p99 11.3 ms off → 21.7 ms at 5% → 32.2 ms at 100%                                                        |
+| e2e against containers   | **3/3 pass**                                                                                             |
+
+### Phase 7c, 7d — remaining
 
 - [ ] `kind` cluster; deployments/services/HPAs/PDBs/configmaps/ingress **actually applied**
 - [ ] Redirect HPA on RPS (custom metric), ingest HPA on consumer lag
 - [ ] `preStop` + `terminationGracePeriodSeconds` long enough to drain the buffer
 - [ ] Migrations as a k8s Job, never on app boot
-- [ ] Full OTel tracing, context propagated **through Kafka headers** (redirect → produce → ingest → aggregate)
-- [ ] Tuned histogram buckets (defaults are useless at this latency)
-- [ ] Sampled redirect logging (logging every redirect at 5k RPS is its own outage)
-- [ ] Grafana dashboards committed as JSON: "hot path" + "pipeline"
-- [ ] Alerts: hit ratio < 90%, lag > 10k, p99 > 50 ms, DLQ non-empty, drops > 0
 - [ ] 1→N pod scaling curve **+ bottleneck analysis**
-- [ ] `docs/RUNBOOK.md`, `docs/threat-model.md`
+- [ ] `docs/RUNBOOK.md`: deploy, rollback and scaling sections (alert responses are done)
+- [ ] `docs/threat-model.md`
 - [ ] README rewritten: lead with the numbers, Mermaid diagram, Grafana + trace screenshots
 
 ### §17 database-optimization checklist — 17 of 17, with two half-answers
@@ -661,11 +688,84 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
   index-only scan performs 121,925 heap fetches. The §17.2 and §17.3 timings therefore
   understate what a maintained table would do.
 
+**Phase 7b deviations and caveats:**
+
+- **The first end-to-end trace was wrong, and the automatic instrumentation was why.**
+  `@opentelemetry/instrumentation-kafkajs` injects `traceparent` into a message's headers at
+  send time, overwriting the context captured during the request — so `click.ingest` came
+  out as a child of `send clicks.raw`, the flush timer, with the redirect absent from the
+  trace entirely. That is precisely the failure ADR 0012 was written to prevent,
+  reintroduced from the other direction. The origin context now travels under
+  `shortly-origin-traceparent` and consumers prefer it. Found by reading the trace rather
+  than by trusting that the code did what the ADR said.
+- **`ShortlyAnalyticsStale` was written wrong twice before it was right.** The first version
+  alerted on `shortly_data_freshness_seconds > 60`, which fires on any idle stack: the
+  aggregator only flushes when it has something to flush, so a quiet afternoon reads as 186
+  seconds of staleness. Guarding on "ingest is still writing" was the obvious fix and was
+  also wrong, because a single click keeps a 5-minute rate above zero long after the
+  aggregator has correctly finished with it. The condition worth paging on needed all three
+  clauses. Found by running it against a real quiet stack, not by review.
+- **The hit-ratio alert deliberately does not use `shortly_cache_hit_ratio`.** That gauge is
+  cumulative since process start, so a naive alert on it fires on every deploy and then
+  stops being sensitive to anything — a total cache outage would take hours to drag a
+  lifetime average below 90%. A recording rule derives the windowed figure from the
+  counters. The lifetime gauge stays because it is what `/internal/cache-stats` reports and
+  what the Phase 2 four-row table measured.
+- **The first bucket benchmark measured its own load generator.** Sixteen closed-loop
+  connections with no pacing reported a true p99 of 43.3 ms and a 1.0× improvement from
+  tuning; the service was fine and the sample was the queue the harness had created. Fixed
+  by making it open-loop at a constant arrival rate, which is what D13 already said. Two of
+  the script's self-checks also fired on real runs and refused to report — one caught the
+  rate limiter answering 13,362 of 20,000 requests.
+- **There is no Alertmanager notification destination.** Rules evaluate, alerts fire, and
+  grouping, inhibition and silencing all work and were verified end to end. The receiver is
+  a named blackhole. Wiring Slack or PagerDuty is one receiver block and it is the only
+  deployment-specific part; a fake webhook in the repo would claim a capability that does
+  not exist.
+- **`RUNBOOK.md` covers alert responses only.** Deploy, rollback and scaling belong to 7c/7d,
+  when there is a cluster to deploy to. It was pulled forward from 7d because every alert
+  annotation points at it, and an alert linking to a document that does not exist is worse
+  than an alert with no link.
+- **The e2e suite is flaky against a cold aggregator, and this phase established why rather
+  than fixing it.** Three separate failures, all of the same spec, all on the 90-second poll
+  for "the click reached the rollups", and none of them a code fault: once because the bucket
+  benchmark had pushed ~88,000 events through the pipeline and the aggregator was still
+  draining, and twice because the suite was started within seconds of an aggregator restart,
+  which costs a consumer-group rebalance plus the eager 19-second `refresh_workspace_windows()`
+  pass before the first flush can happen. Every re-run against a settled stack passed 3/3.
+  The consumer-lag metric is what made the first diagnosis take a minute rather than an
+  afternoon; the honest fix is a readiness gate the suite waits on, and it belongs with the
+  §19 CI wiring alongside the cold-start budget already noted there.
+- **Two batch spans were created but never activated, which made them useless.**
+  `startSpan` alone does not make a span the parent of anything: the pg instrumentation
+  parents its statements to whatever is _active_, so `rollup.flush` and the ingest batch
+  write produced a Jaeger full of orphan `pg.query:INSERT` roots and a flush span that said
+  nothing the histogram did not. Found by reading the traces after the rebuild rather than
+  by assuming the code did what it was named for. Both now run inside `context.with`.
+- **The retry hardening from 7b's first half had a hole, found by falling into it.**
+  `.npmrc`'s `fetch-retries=5` governs pnpm's registry traffic, but corepack downloads pnpm
+  itself before pnpm exists, and that fetch is not covered. A rebuild failed with
+  `EAI_AGAIN registry.npmjs.org` while fetching `pnpm-9.15.4.tgz` — indistinguishable from
+  a broken install, and the third time this class of failure has cost this project time.
+  All five Dockerfiles now fetch the pinned pnpm in its own cached layer.
+- **`@opentelemetry/instrumentation-fastify` is not used.** It is deprecated in favour of
+  `@fastify/otel`, and the only thing it was wanted for — a route-templated span name — the
+  redirect handler sets on the active HTTP span itself.
+- **Host Node is still v20.20.2**, against `engines: >=22`. Flagged in Phase 0, unresolved
+  since. The containers under measurement run v22.23.2 and the benchmark records both.
+- **Redis was serving with the Bloom pre-check off for the whole verification run**
+  (`bloom pre-check disabled` in the redirect log, `shortly_cache_bloom_active` at 0). That
+  is the Phase 2 fail-safe working as designed after a Redis restart, and it is visible on
+  the dashboard as a stat panel — but it does mean the measured runs did not exercise the
+  pre-check path.
+
 ### §19 load-test checklist
 
 - [ ] `redirect-hot.js`, `redirect-cold.js`, `redirect-scan.js`, `create-links.js`, `mixed.js` (95/4/1)
 - [ ] `chaos.sh`: kill Redis, then Kafka, asserting SLOs through each. _DB-replica chaos optional — expensive on 7.6 GB for the signal_
 - [ ] k6 thresholds as pass/fail, wired to a nightly CI job
+- [ ] A pipeline-readiness gate the e2e suite waits on, so a cold or backlogged aggregator
+      fails as "not ready yet" rather than as "the click never arrived"
 - [ ] BENCHMARKS.md: results per scenario with hardware, git SHA, date, methodology
 
 **Phase 7 DoD (all slices):** `docs/database-optimization.md` complete with real
@@ -694,16 +794,19 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
 | 0009 | Auth: rolled on argon2 + jose, not Lucia or Auth.js | —              |
 | 0010 | sha256 for API keys, not argon2                     | 6              |
 | 0011 | Id allocation moves to a Postgres sequence          | 6              |
+| 0012 | Trace context captured at emit, not at produce      | 7b             |
 
 ## Risk register
 
-| Risk                                                         | Mitigation                                                                                                                                        |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 5k RPS unreachable with k6 co-resident                       | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint                                                     |
-| Thermal throttling skews latency                             | 3 runs, warmup discarded, median + spread, quiet machine                                                                                          |
-| 7.6 GB VM too small for 50M rows                             | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                                                                          |
-| Scaling curve flattens at 2 pods                             | Reframed as bottleneck analysis — a better artifact anyway                                                                                        |
-| Phase 6 polish eats Phase 7                                  | Explicit guardrail: clean and dense is the bar                                                                                                    |
-| MaxMind key unavailable (O2)                                 | Checked-in test mmdb + bring-your-own-key docs                                                                                                    |
-| Docker Desktop port-proxy corrupts benchmarks                | D12: k6 containerised on the compose network                                                                                                      |
-| Transient registry failures read as permanent build breakage | **Resolved in 7b.** `fetch-retries=5` in `.npmrc` + a BuildKit cache mount for the pnpm store, so a DNS blip retries instead of failing the build |
+| Risk                                                                | Mitigation                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 5k RPS unreachable with k6 co-resident                              | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint                                                                                                                                                                     |
+| Thermal throttling skews latency                                    | 3 runs, warmup discarded, median + spread, quiet machine                                                                                                                                                                                                          |
+| 7.6 GB VM too small for 50M rows                                    | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                                                                                                                                                                                          |
+| Scaling curve flattens at 2 pods                                    | Reframed as bottleneck analysis — a better artifact anyway                                                                                                                                                                                                        |
+| Phase 6 polish eats Phase 7                                         | Explicit guardrail: clean and dense is the bar                                                                                                                                                                                                                    |
+| MaxMind key unavailable (O2)                                        | Checked-in test mmdb + bring-your-own-key docs                                                                                                                                                                                                                    |
+| Docker Desktop port-proxy corrupts benchmarks                       | D12: k6 containerised on the compose network                                                                                                                                                                                                                      |
+| Transient registry failures read as permanent build breakage        | **Resolved in 7b.** `fetch-retries=5` in `.npmrc` + a BuildKit cache mount for the pnpm store, so a DNS blip retries instead of failing the build. Hit twice more during 7b — a failed `prisma generate` and a failed image pull — and retried through both times |
+| Observability instrumentation itself changes the numbers it reports | **Measured in 7b, not assumed.** Tracing costs 48% of the redirect p99 at 100% sampling and is committed at 5%. Every benchmark records the sampling ratio in force                                                                                               |
+| Alert rules that are wrong in ways only production reveals          | Two of the eight were wrong on first write and were caught by running them against a real quiet stack. Any rule whose naive form fires on an idle system now carries a traffic guard and a comment saying what it did before                                      |

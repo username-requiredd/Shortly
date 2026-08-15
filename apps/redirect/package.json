@@ -16,6 +16,7 @@
     "@shortly/cache": "workspace:*",
     "@shortly/core": "workspace:*",
     "@shortly/events": "workspace:*",
+    "@shortly/observability": "workspace:*",
     "fastify": "^5.2.1",
     "kafkajs": "^2.2.4",
     "pg": "^8.13.1"

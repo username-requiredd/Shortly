@@ -614,6 +614,85 @@ measurement is the deliverable; the dependency is not adopted.
 
 ---
 
+## Phase 7b — what observability costs, and what the buckets buy
+
+Script: `bench/histogram-buckets.mjs` · date 2026-08-15 · full stack containerised, with
+Prometheus, Alertmanager, Grafana and Jaeger co-resident · Postgres holding the 50M-row
+click table from Phase 5.
+
+**Method note.** This benchmark drives the redirect service at a constant arrival rate
+(D13) from a Node container on the compose network (D12), records every request's latency
+**from the moment it was due** rather than from the moment it was sent, and treats that
+sample as ground truth. It is not k6, so these numbers are not directly comparable with the
+Phase 1–3 tables above, which are. What the three rows below _are_ comparable with is each
+other: same harness, same session, same offered rate, one setting changed.
+
+### The cost of tracing on the hot path
+
+20,000 requests at 500/s, 2,000 discarded as warmup. Metrics are on in all three rows —
+this isolates tracing only.
+
+| Tracing                    |     p50 |     p90 |     p99 |
+| -------------------------- | ------: | ------: | ------: |
+| Off                        | 0.63 ms | 1.89 ms | 11.3 ms |
+| **5% (committed default)** | 0.82 ms | 2.14 ms | 21.7 ms |
+| 100%                       | 0.99 ms | 4.32 ms | 32.2 ms |
+
+Head sampling is not a rounding detail on this path. Going from 5% to 100% costs 21% at the
+median and **48% at the p99**, because every sampled request allocates a recording span,
+serialises attributes, and queues it for a batched OTLP export that competes with the
+request loop for the same single thread. 5% is the committed default for that reason.
+
+The p99 figures are high against §2's 15 ms target and should not be read as a regression
+against the Phase 2 table: this run has Prometheus scraping, Grafana, Jaeger and
+Alertmanager on the same 12-thread laptop, which none of the earlier runs did.
+
+### Histogram bucket resolution
+
+Same sample, binned twice. `histogram_quantile` interpolates linearly inside whichever
+bucket the quantile lands in, so the error is a property of the boundaries and nothing else
+— more traffic cannot improve it. Errors are against the true quantile of the raw sample.
+
+At the committed 5% sampling:
+
+| Quantile |    True | prom-client defaults |  Error | `REDIRECT_BUCKETS` |    Error |
+| -------- | ------: | -------------------: | -----: | -----------------: | -------: |
+| p50      | 0.82 ms |              2.61 ms | 218.6% |            0.82 ms | **0.2%** |
+| p90      | 2.14 ms |              4.70 ms | 119.9% |            2.29 ms | **7.1%** |
+| p95      | 4.02 ms |              4.96 ms |  23.4% |            4.02 ms | **0.2%** |
+| p99      | 21.7 ms |              23.1 ms |   6.4% |            21.9 ms | **0.9%** |
+
+**7.2× better at the p99 and effectively exact at the median**, for 17 buckets per label
+set instead of 12. With tracing off the picture is the same shape — p50 304.8% → 0.5%, p99
+9.9% → 2.5%.
+
+The reason the defaults fail at the median is not subtlety: their smallest boundary is
+5 ms, this service's p50 is under 1 ms, so more than half of all observations land in the
+first bucket and every estimate inside it is one straight-line guess across `(0, 5 ms]`.
+
+**Where the tuning bought nothing.** The first run of this benchmark used sixteen
+closed-loop connections instead of an arrival rate. That measured a true p99 of 43.3 ms —
+not because the service is slow, but because an unpaced closed loop offers as much load as
+the system will take and then measures the queue it created. Both bucket sets put that p99
+in the same coarse `(25 ms, 50 ms]` bucket, so the tuned set showed a 1.0× improvement. The
+buckets were not at fault and were not changed; the harness was. D13 exists for exactly
+this, and it is easier to believe about someone else's benchmark than about your own.
+
+### Self-checks
+
+The script refuses to report rather than reporting something wrong, and both refusals fired
+on real runs before the numbers above existed:
+
+- **Every response must be a 302.** The first attempt returned `302×6638 429×13362` — the
+  per-IP redirect limiter was answering two thirds of the load, and the "latency
+  distribution" would have been mostly the limiter's rejection path.
+- **The achieved arrival rate must be within 5% of the target.** A driver that cannot keep
+  its schedule is measuring itself.
+- **The true p99 must fall inside the tuned set's finite range**, or the comparison is
+  between two different kinds of failure rather than between two sets of boundaries.
+
+---
+
 ## Not yet measured
 
 Recorded so the gaps are visible rather than implied:

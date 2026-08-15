@@ -1,5 +1,12 @@
-import type { CachedLink, CacheStats } from '@shortly/cache';
+import type { CachedLink, CacheStats, ResolveResult, ResolveSource } from '@shortly/cache';
 import { LocalRateLimiter } from '@shortly/cache';
+import {
+  SampledLogger,
+  createHotPathMetrics,
+  createRegistry,
+  type HotPathMetrics,
+  type Registry,
+} from '@shortly/observability';
 import type { FastifyInstance } from 'fastify';
 import { issuePasswordToken, passwordCookieName } from './password-gate';
 import { buildServer } from './server';
@@ -31,12 +38,19 @@ const emptyStats = (): CacheStats => ({
   redisErrors: 0,
 });
 
-type ResolveMock = jest.Mock<Promise<CachedLink | null>, [string]>;
+type ResolveMock = jest.Mock<Promise<ResolveResult>, [string]>;
 
-const resolves = (value: CachedLink | null): ResolveMock =>
-  jest.fn<Promise<CachedLink | null>, [string]>().mockResolvedValue(value);
+const resolves = (value: CachedLink | null, source: ResolveSource = 'l1'): ResolveMock =>
+  jest.fn<Promise<ResolveResult>, [string]>().mockResolvedValue({ link: value, source });
+
+let registry: Registry;
+let metrics: HotPathMetrics;
 
 function build(overrides: Partial<RedirectDeps> = {}): FastifyInstance {
+  // A fresh registry per server, so one test's counters cannot be read by the next.
+  registry = createRegistry({ service: 'redirect-test', defaultMetrics: false });
+  metrics = createHotPathMetrics(registry);
+
   return buildServer({
     resolve: resolves(activeLink),
     consumeClick: jest.fn<Promise<boolean>, [string, number]>().mockResolvedValue(true),
@@ -45,10 +59,26 @@ function build(overrides: Partial<RedirectDeps> = {}): FastifyInstance {
     ping: () => Promise.resolve(),
     stats: () => ({ cache: emptyStats(), hitRatio: 0, bloomActive: false }),
     rateLimiter: new LocalRateLimiter(),
+    metrics,
+    registry,
+    logger: new SampledLogger({ sampleEvery: 1_000_000, write: () => undefined }),
     passwordSecret: SECRET,
     passwordTtlSeconds: 3_600,
     ...overrides,
   });
+}
+
+/** Sum of the histogram's observations for one label pair. */
+async function observed(outcome: string, source: string): Promise<number> {
+  const metric = await metrics.duration.get();
+  return (
+    metric.values.find(
+      (value) =>
+        value.metricName === 'shortly_redirect_duration_seconds_count' &&
+        value.labels.outcome === outcome &&
+        value.labels.source === source,
+    )?.value ?? 0
+  );
 }
 
 describe('redirect server', () => {
@@ -395,6 +425,112 @@ describe('redirect server', () => {
 
       const client = await server.inject({ method: 'GET', url: '/JTcwrPw' });
       expect(client.headers['content-type']).toContain('application/json');
+    });
+  });
+
+  describe('metrics', () => {
+    it('labels the latency histogram with the outcome and the layer that answered', async () => {
+      server = build({ resolve: resolves(activeLink, 'l2_stale') });
+
+      await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(await observed('redirect', 'l2_stale')).toBe(1);
+      expect(await observed('redirect', 'l1')).toBe(0);
+    });
+
+    it.each([
+      ['a 404', null, 'not_found'],
+      ['a deactivated link', { ...activeLink, isActive: false }, 'gone'],
+      ['a protected link', { ...activeLink, hasPassword: true }, 'password_required'],
+    ])('records %s under its own outcome', async (_label, link, outcome) => {
+      server = build({ resolve: resolves(link, 'db') });
+
+      await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(await observed(outcome, 'db')).toBe(1);
+    });
+
+    it('records a rate-limited request without a cache source, because there was none', async () => {
+      server = build({ redirectPolicy: { limit: 1, windowSeconds: 60 } });
+
+      await server.inject({ method: 'GET', url: '/JTcwrPw' });
+      await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      expect(await observed('rate_limited', 'none')).toBe(1);
+      const limited = await metrics.rateLimited.get();
+      expect(limited.values.find((v) => v.labels.scope === 'redirect')?.value).toBe(1);
+    });
+
+    it('does not measure its own scrape or the health probes', async () => {
+      // Otherwise every dashboard is dominated by Prometheus and the container runtime,
+      // and the redirect p99 quietly becomes the p99 of "mostly /health/live".
+      server = build();
+
+      await server.inject({ method: 'GET', url: '/health/live' });
+      await server.inject({ method: 'GET', url: '/metrics' });
+      await server.inject({ method: 'GET', url: '/internal/cache-stats' });
+
+      const metric = await metrics.duration.get();
+      expect(metric.values).toHaveLength(0);
+    });
+
+    it('exposes the exposition on /metrics', async () => {
+      server = build();
+      await server.inject({ method: 'GET', url: '/JTcwrPw' });
+
+      const response = await server.inject({ method: 'GET', url: '/metrics' });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-type']).toContain('text/plain');
+      expect(response.body).toContain('shortly_redirect_duration_seconds_bucket');
+      // D2: every metric this project defines carries the project's own prefix.
+      expect(response.body).not.toMatch(/^snip_/m);
+    });
+
+    it('refreshes bridged counters before rendering, not after', async () => {
+      // The bug this prevents is a dashboard that is always exactly one scrape stale, which
+      // looks like nothing at all until you are watching a graph during an incident.
+      let refreshed = 0;
+      server = build({
+        refreshBridged: () => {
+          refreshed += 1;
+          metrics.cacheHitRatio.set(0.987);
+        },
+      });
+
+      const response = await server.inject({ method: 'GET', url: '/metrics' });
+
+      expect(refreshed).toBe(1);
+      expect(response.body).toContain('shortly_cache_hit_ratio{service="redirect-test"} 0.987');
+    });
+  });
+
+  describe('sampled logging', () => {
+    it('writes one line per sample interval and counts the rest', async () => {
+      const lines: string[] = [];
+      const logger = new SampledLogger({ sampleEvery: 3, write: (line) => lines.push(line) });
+      server = build({ logger, redirectPolicy: { limit: 100, windowSeconds: 60 } });
+
+      for (let i = 0; i < 9; i += 1) {
+        await server.inject({ method: 'GET', url: '/JTcwrPw' });
+      }
+
+      expect(lines).toHaveLength(3);
+      expect(lines[0]).toContain('code=JTcwrPw');
+      expect(lines[0]).toContain('status=302');
+      expect(lines[0]).toContain('outcome=redirect');
+      expect(logger.stats.suppressed).toBe(6);
+    });
+
+    it('does not log the scrape endpoint', async () => {
+      const lines: string[] = [];
+      server = build({
+        logger: new SampledLogger({ sampleEvery: 1, write: (l) => lines.push(l) }),
+      });
+
+      await server.inject({ method: 'GET', url: '/metrics' });
+
+      expect(lines).toEqual([]);
     });
   });
 

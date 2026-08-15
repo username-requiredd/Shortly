@@ -357,4 +357,60 @@ describe('LinkCache', () => {
       expect(cache.hitRatio).toBeCloseTo(0.99, 5);
     });
   });
+
+  describe('reported resolve source', () => {
+    // This is the label on shortly_redirect_duration_seconds. A latency histogram over a
+    // layered cache that cannot say which layer answered is close to useless: 40 ms is
+    // unremarkable for a database read and an emergency for an L1 hit.
+
+    it('names each layer as it answers', async () => {
+      const { cache, load } = build({ l1TtlMs: 20 });
+
+      expect(await cache.resolveWithSource('JTcwrPw')).toEqual({ link, source: 'db' });
+      expect(await cache.resolveWithSource('JTcwrPw')).toEqual({ link, source: 'l1' });
+
+      await sleep(50);
+      expect(await cache.resolveWithSource('JTcwrPw')).toEqual({ link, source: 'l2' });
+
+      load.mockResolvedValue(null);
+      expect(await cache.resolveWithSource('nOtHere')).toEqual({ link: null, source: 'db_miss' });
+      expect(await cache.resolveWithSource('nOtHere')).toEqual({
+        link: null,
+        source: 'l1_negative',
+      });
+    });
+
+    it('distinguishes a stale-while-revalidate hit from a fresh one', async () => {
+      // Same latency, different meaning: a run of l2_stale is the signal that the L2 TTL
+      // is too short for the traffic, and it is invisible if both report as 'l2'.
+      const { cache } = build({ l1TtlMs: 20, l2TtlSeconds: 1, refreshAfterRatio: 0.1 });
+
+      await cache.resolveWithSource('JTcwrPw');
+      await sleep(200);
+
+      expect((await cache.resolveWithSource('JTcwrPw')).source).toBe('l2_stale');
+    });
+
+    it('names a Bloom rejection', async () => {
+      const { cache, redis, load } = build();
+      await makeBloomReady(redis, cache, ['JTcwrPw']);
+
+      const result = await cache.resolveWithSource('zzzzzzz');
+
+      expect(result).toEqual({ link: null, source: 'bloom' });
+      expect(load).not.toHaveBeenCalled();
+    });
+
+    it('names an L2 negative', async () => {
+      // L1 off, so the negative marker can only have come from Redis.
+      const { cache, redis, load } = build({ l1TtlMs: 0 });
+      redis.seed(cacheKeys.link('JTcwrPw'), NEGATIVE_MARKER);
+
+      expect(await cache.resolveWithSource('JTcwrPw')).toEqual({
+        link: null,
+        source: 'l2_negative',
+      });
+      expect(load).not.toHaveBeenCalled();
+    });
+  });
 });

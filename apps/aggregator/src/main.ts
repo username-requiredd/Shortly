@@ -1,5 +1,18 @@
+// First import, and it has to stay first — see packages/observability/src/bootstrap.ts.
+import { tracing } from '@shortly/observability/bootstrap';
 import { createServer } from 'node:http';
 import { TOPICS, enrichedClickEventSchema } from '@shortly/events';
+import {
+  ConsumerLagPoller,
+  SpanKind,
+  context,
+  contextFromHeaders,
+  createAggregatorMetrics,
+  createConsumerLagGauge,
+  createRegistry,
+  serveMetrics,
+  trace,
+} from '@shortly/observability';
 import Redis from 'ioredis';
 import { Kafka, logLevel } from 'kafkajs';
 import { Pool } from 'pg';
@@ -45,6 +58,11 @@ async function bootstrap(): Promise<void> {
   const uniques = new UniqueVisitors(redis, pool, warn);
   const window = new TumblingWindow();
 
+  const registry = createRegistry({ service: 'aggregator' });
+  const metrics = createAggregatorMetrics(registry);
+  const lagGauge = createConsumerLagGauge(registry);
+  const tracer = trace.getTracer('shortly-aggregator');
+
   const stats = {
     events: 0,
     flushes: 0,
@@ -79,8 +97,21 @@ async function bootstrap(): Promise<void> {
     const startedAt = Date.now();
     const contents = window.drain();
 
+    // A span for the flush, not a child of anything: a flush covers events from hundreds
+    // of unrelated requests, so parenting it to one of them would be a lie about causality.
+    // The per-event `click.aggregate` spans below are where the trace joins up.
+    const span = tracer.startSpan('rollup.flush');
+
     try {
-      const result = await writer.flush(contents);
+      // `context.with`, not just `startSpan`. Creating a span and never activating it
+      // produces a span with no children: the pg instrumentation parents its statements to
+      // whatever is active, and with nothing active every upsert in the flush becomes its
+      // own root trace. That is what the first containerised run of this phase produced —
+      // a Jaeger full of orphan `pg.query:INSERT` spans and a `rollup.flush` that said
+      // nothing the flush-duration histogram did not already say.
+      const result = await context.with(trace.setSpan(context.active(), span), () =>
+        writer.flush(contents),
+      );
       stats.events += result.events;
       stats.hourlyRows += result.hourlyRows;
       stats.dailyRows += result.dailyRows;
@@ -89,6 +120,19 @@ async function bootstrap(): Promise<void> {
       stats.flushes += 1;
       stats.lastFlushMs = Date.now() - startedAt;
       stats.lastFlushAt = new Date().toISOString();
+
+      metrics.flushDuration.observe(stats.lastFlushMs / 1_000);
+      metrics.events.inc(result.events);
+      metrics.rows.inc({ grain: 'hourly' }, result.hourlyRows);
+      metrics.rows.inc({ grain: 'daily' }, result.dailyRows);
+      metrics.rows.inc({ grain: 'link_daily' }, result.linkDailyRows);
+      metrics.rows.inc({ grain: 'workspace_daily' }, result.workspaceRows);
+      if (span.isRecording()) {
+        span.setAttributes({
+          'shortly.cells': contents.cells.length,
+          'shortly.events': result.events,
+        });
+      }
 
       await uniques.record(contents.uniques);
       for (const key of contents.uniques.keys()) pendingHllKeys.add(key);
@@ -99,12 +143,15 @@ async function bootstrap(): Promise<void> {
       await redis?.set(LAST_FLUSH_KEY, stats.lastFlushAt).catch(() => undefined);
     } catch (error) {
       stats.errors += 1;
+      metrics.errors.inc();
+      span.recordException(error as Error);
       // The window is already drained, so this batch is lost rather than retried. Losing
       // an aggregate is recoverable — click_events is the source of truth and the rollups
       // can be rebuilt from it — whereas blocking the consumer on a database problem
       // would back the whole pipeline up.
       warn(`rollup flush failed, ${contents.events} event(s) not aggregated: ${describe(error)}`);
     } finally {
+      span.end();
       flushing = false;
     }
   };
@@ -137,15 +184,30 @@ async function bootstrap(): Promise<void> {
             JSON.parse(message.value?.toString('utf8') ?? ''),
           );
           if (parsed.success) {
+            // The last hop of the click's trace. It closes immediately: folding an event
+            // into the window is the whole of the work, and the upsert it eventually
+            // contributes to belongs to a flush that covers hundreds of other events.
+            const span = tracer.startSpan(
+              'click.aggregate',
+              { kind: SpanKind.CONSUMER },
+              contextFromHeaders(message.headers),
+            );
             window.add(parsed.data);
+            if (span.isRecording()) {
+              span.setAttribute('shortly.link_id', parsed.data.linkId);
+            }
+            span.end();
           }
           // Malformed enriched events are dropped rather than dead-lettered: the ingest
           // service already validated them and click_events holds the durable copy, so
           // anything unreadable here is a bug to fix, not data to recover.
         } catch {
           stats.errors += 1;
+          metrics.errors.inc();
         }
       }
+
+      metrics.windowCells.set(window.size);
 
       if (window.size >= env.AGGREGATOR_MAX_CELLS) {
         await flush();
@@ -194,8 +256,10 @@ async function bootstrap(): Promise<void> {
       stats.lastWindowRefreshMs = Date.now() - startedAt;
       stats.lastWindowRefreshAt = new Date().toISOString();
       stats.windowsRefreshed = result.rows[0]?.refresh_workspace_windows ?? 0;
+      metrics.windowRefresh.observe(stats.lastWindowRefreshMs / 1_000);
     } catch (error) {
       stats.errors += 1;
+      metrics.errors.inc();
       warn(`workspace window refresh failed: ${describe(error)}`);
     } finally {
       refreshingWindows = false;
@@ -222,6 +286,7 @@ async function bootstrap(): Promise<void> {
       // still there and the next pass will try again. It must not take the aggregator down
       // with it, because the pipeline is what the service is actually for.
       stats.errors += 1;
+      metrics.errors.inc();
       warn(`retention pass failed: ${describe(error)}`);
     }
   };
@@ -244,7 +309,35 @@ async function bootstrap(): Promise<void> {
   }, env.RETENTION_INTERVAL_MS);
   retentionTimer.unref();
 
+  // Freshness is derived at scrape time rather than published on the flush path: the
+  // number that matters is how stale the data is *now*, and a gauge written only on a
+  // successful flush stops moving at exactly the moment it becomes interesting.
+  const refreshBridged = (): void => {
+    metrics.windowCells.set(window.size);
+    metrics.freshness.set(
+      stats.lastFlushAt === null
+        ? process.uptime()
+        : (Date.now() - Date.parse(stats.lastFlushAt)) / 1_000,
+    );
+  };
+
+  const admin = kafka.admin();
+  await admin.connect();
+  const lag = new ConsumerLagPoller({
+    admin,
+    groupId: env.AGGREGATOR_GROUP_ID,
+    topic: TOPICS.enriched,
+    gauge: lagGauge,
+    onError: warn,
+  });
+  lag.start();
+
   const health = createServer((request, response) => {
+    if (request.url === '/metrics') {
+      void serveMetrics(registry, request, response, refreshBridged);
+      return;
+    }
+
     if (request.url === '/health/live') {
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(
@@ -279,13 +372,16 @@ async function bootstrap(): Promise<void> {
     void (async () => {
       log(`\n${signal} received, flushing the open window`);
       try {
+        lag.stop();
         await consumer.disconnect();
         // Anything accumulated but not yet written would be lost otherwise.
         await flush();
         await uniques.snapshot([...pendingHllKeys]);
+        await admin.disconnect();
         health.close();
         await pool.end();
         redis?.disconnect();
+        await tracing?.shutdown();
       } catch (error) {
         warn(`shutdown error: ${describe(error)}`);
       } finally {

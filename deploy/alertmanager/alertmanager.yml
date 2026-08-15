@@ -1,0 +1,43 @@
+# Alertmanager for the local stack.
+#
+# There is no Slack webhook, no PagerDuty key and no email server here, and adding a fake
+# one would be worse than admitting that: an alerting config that claims to page someone
+# and does not is exactly the failure this whole phase exists to make visible.
+#
+# What *is* real is everything upstream of the notification: rules evaluate, alerts fire,
+# and grouping, inhibition and silencing all work and can be seen at http://localhost:9093.
+# Wiring a destination is one receiver block, and it is the only part that is deployment
+# specific.
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: 'blackhole'
+  # Group by the alert and the component rather than by instance: four ingest replicas all
+  # falling behind is one incident, and four notifications for it is how alert fatigue
+  # starts.
+  group_by: ['alertname', 'component']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+  routes:
+    - matchers:
+        - severity = "critical"
+      receiver: 'blackhole'
+      # Criticals wait less before the first notification and repeat sooner.
+      group_wait: 10s
+      repeat_interval: 1h
+
+inhibit_rules:
+  # A service that is not being scraped cannot report a cache hit ratio or a p99, so the
+  # derived alerts about it are noise on top of the real one.
+  - source_matchers:
+      - alertname = "ShortlyTargetDown"
+    target_matchers:
+      - severity =~ "warning|critical"
+    equal: ['component']
+
+receivers:
+  - name: 'blackhole'

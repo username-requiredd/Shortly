@@ -1,0 +1,56 @@
+# Prometheus for the local compose stack.
+#
+# Scrape interval is 15 s throughout. It is deliberately not faster: every alert here is
+# about a condition that persists for minutes, and a 5 s interval would quadruple the
+# series churn on a 7.6 GB VM to make graphs that look smoother and say the same thing.
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    stack: shortly-local
+
+rule_files:
+  - /etc/prometheus/rules.yml
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  # Fixed single instances: one container each, named in compose.
+  - job_name: redirect
+    static_configs:
+      - targets: ['redirect:8080']
+
+  - job_name: api
+    static_configs:
+      - targets: ['api:3000']
+
+  # ingest and aggregator have no container_name and no published host port, precisely so
+  # that `docker compose up --scale ingest=4` works — scaling across the consumer group is
+  # the point of having twelve partitions. A static target would therefore scrape whichever
+  # replica Docker's DNS happened to answer with and silently miss the other three.
+  #
+  # Compose's embedded DNS returns an A record per replica, so DNS service discovery
+  # enumerates them all and each gets its own `instance` label.
+  - job_name: ingest
+    dns_sd_configs:
+      - names: ['ingest']
+        type: A
+        port: 8081
+        refresh_interval: 15s
+
+  - job_name: aggregator
+    dns_sd_configs:
+      - names: ['aggregator']
+        type: A
+        port: 8082
+        refresh_interval: 15s
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ['localhost:9090']
