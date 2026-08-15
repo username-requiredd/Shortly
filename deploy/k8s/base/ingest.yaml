@@ -1,0 +1,107 @@
+# The ingest consumer. Scaled by the HPA on consumer lag â€” the metric Phase 4 listed,
+# Phase 5 deferred, and Phase 7b finally built.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest
+  namespace: shortly
+  labels: { app.kubernetes.io/name: ingest }
+spec:
+  # Headless. Nothing calls into this service â€” it consumes from Kafka â€” and the only
+  # reason it has a Service at all is so Prometheus can discover every replica's /metrics
+  # individually. A ClusterIP would load-balance scrapes across pods and give one
+  # arbitrary pod's counters a different value on every scrape.
+  clusterIP: None
+  selector: { app.kubernetes.io/name: ingest }
+  ports:
+    - { name: http, port: 8081, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest
+  namespace: shortly
+  labels: { app.kubernetes.io/name: ingest }
+spec:
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: { app.kubernetes.io/name: ingest }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # One at a time, and no surge. Every new or departing pod triggers a consumer-group
+      # rebalance, during which the whole group stops consuming; rolling two at once
+      # doubles the rebalances for no benefit. maxSurge 0 because an extra replica beyond
+      # the partition count would get no assignment anyway.
+      maxUnavailable: 1
+      maxSurge: 0
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: ingest }
+      annotations:
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '8081'
+    spec:
+      # Longer than the redirect's. `consumer.disconnect()` waits for the in-flight
+      # `eachBatch` handler to return so whatever is mid-write finishes and commits, and a
+      # batch of up to 500 rows against a busy Postgres is not instant. Killing here does
+      # not lose data â€” the pipeline is at-least-once and the insert is idempotent â€” but it
+      # does mean redelivery and duplicate work.
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        # Numeric, not the image's `USER node`. The kubelet cannot verify that a *named*
+        # user is non-root — it has no way to resolve the name inside the image — so
+        # `runAsNonRoot: true` alone fails the container with CreateContainerConfigError.
+        # 1000 is the node image's `node` user.
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: ingest
+          image: shortly-ingest:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - { name: http, containerPort: 8081 }
+          envFrom:
+            - configMapRef: { name: shortly-config }
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: DATABASE_URL } }
+            - name: IP_HASH_SECRET
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: IP_HASH_SECRET } }
+            - name: OTEL_SERVICE_NAME
+              value: shortly-ingest
+            - name: INGEST_BATCH_SIZE
+              value: '500'
+          readinessProbe:
+            httpGet: { path: /health/live, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            failureThreshold: 4
+          resources:
+            requests: { cpu: 150m, memory: 192Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ['ALL'] }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ingest
+  namespace: shortly
+spec:
+  # A floor of one, not a percentage. Unlike the redirect path, this service can fall
+  # behind without anyone noticing immediately â€” what must not happen is the group going
+  # to zero members during a node drain, because then lag grows without bound and the
+  # only alert that fires is the one about lag.
+  minAvailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: ingest }

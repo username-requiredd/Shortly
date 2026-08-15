@@ -1,0 +1,34 @@
+# Pins the controller to the node whose ports are published to the host.
+#
+# The kind provider manifest gives the controller `hostPort: 80`, which only reaches
+# anything on a node with a matching `extraPortMapping` — and deploy/k8s/kind-cluster.yaml
+# puts that mapping on the control-plane, along with the `ingress-ready=true` label the
+# manifest used to select on.
+#
+# v1.13.1 no longer carries that nodeSelector. The controller therefore schedules onto
+# whichever node the scheduler likes, binds hostPort 80 there, and the whole ingress goes
+# quiet: `kubectl get ingress` shows an address, the controller logs a successful
+# configuration reload, and every request to the host port is refused because nothing is
+# listening on the node that has it. Nothing reports an error, because from Kubernetes'
+# point of view nothing is wrong.
+#
+# The toleration is required with it: the control-plane carries a NoSchedule taint, so a
+# nodeSelector alone would leave the pod Pending forever.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingress-nginx-controller
+  namespace: ingress-nginx
+spec:
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+        ingress-ready: 'true'
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Equal
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Equal
+          effect: NoSchedule

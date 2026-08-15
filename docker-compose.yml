@@ -1,4 +1,4 @@
-﻿# Local development stack.
+# Local development stack.
 #
 # Deliberately at the repo root rather than deploy/ (which brief Â§4 suggests) so that a
 # reviewer can clone and type `docker compose up` with no arguments. deploy/ holds the
@@ -202,7 +202,9 @@ services:
       INGEST_BATCH_SIZE: ${INGEST_BATCH_SIZE:-500}
       # Salt for the daily IP hash. Local default only; see docs/privacy.md.
       IP_HASH_SECRET: ${IP_HASH_SECRET:-local-development-only-do-not-use-in-production-001}
-      GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/repo/apps/ingest/data/GeoIP2-City-Test.mmdb}
+      # /app, not /repo: since Phase 7c the image is a two-stage build whose runtime stage
+      # holds only the deployed package, and the test mmdb travels inside it.
+      GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/app/data/GeoIP2-City-Test.mmdb}
       OTEL_SERVICE_NAME: shortly-ingest
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT-}
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.05}

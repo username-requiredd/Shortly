@@ -1,0 +1,43 @@
+# Plain kustomize, no helm. Two reasons, and neither is taste.
+#
+# There is exactly one deployment target — a kind cluster on a laptop (D6: no cloud) — so
+# the templating a chart exists to provide would have one set of values, and a chart with
+# one values file is a manifest with extra indirection. And the repo has no package manager
+# for infrastructure: the Prometheus rules, the Alertmanager routing and the Grafana
+# dashboards from Phase 7b are all committed files that can be read as what runs.
+#
+#   kubectl apply -k deploy/k8s/base
+#
+# kubectl has kustomize built in, so this adds no tool to the prerequisites.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: shortly
+
+commonLabels:
+  app.kubernetes.io/part-of: shortly
+
+resources:
+  # Order matters to readability, not to kubectl — it sorts by kind before applying, so the
+  # Namespace lands before the things inside it regardless.
+  - namespace.yaml
+  - config.yaml
+  - secrets.yaml
+
+  # Stateful dependencies.
+  - postgres.yaml
+  - redis.yaml
+  - redpanda.yaml
+  - minio.yaml
+
+  # Schema, before anything that reads it.
+  - migrate-job.yaml
+
+  # Application.
+  - redirect.yaml
+  - api.yaml
+  - ingest.yaml
+  - aggregator.yaml
+  - web.yaml
+
+  - ingress.yaml

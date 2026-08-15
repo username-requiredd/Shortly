@@ -1,6 +1,6 @@
-﻿# Build context is the repo root. See apps/redirect/Dockerfile for why this is a single
-# stage for now.
-FROM node:22-alpine
+# Build context is the repo root. Two stages since Phase 7c — see apps/redirect/Dockerfile
+# for the measurement that motivated it.
+FROM node:22-alpine AS build
 
 RUN corepack enable
 # Fetch the pinned pnpm in its own layer, rather than letting corepack download it lazily
@@ -41,8 +41,22 @@ RUN pnpm --filter @shortly/events build \
   && pnpm --filter @shortly/observability build \
   && pnpm --filter @shortly/ingest build
 
+# See apps/redirect/Dockerfile for what this leaves behind and why.
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+  pnpm deploy --filter @shortly/ingest --prod --store-dir /pnpm/store /out
+
+# ---------------------------------------------------------------------------------------
+FROM node:22-alpine AS runtime
+
+WORKDIR /app
+COPY --from=build --chown=node:node /out ./
+
+# The checked-in MaxMind *test* database travels with the package rather than being mounted,
+# so a pod needs no volume to do geo enrichment. It resolves only a handful of synthetic
+# ranges; a real GeoLite2 file is a bring-your-own-key mount (open item O2, docs/privacy.md).
+ENV GEOIP_DB_PATH=/app/data/GeoIP2-City-Test.mmdb
 ENV NODE_ENV=production
 EXPOSE 8081
 
 USER node
-CMD ["node", "apps/ingest/dist/main.js"]
+CMD ["node", "dist/main.js"]

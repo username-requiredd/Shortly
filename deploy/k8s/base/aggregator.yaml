@@ -1,0 +1,90 @@
+# The aggregator. One replica, and not autoscaled.
+#
+# It could be scaled â€” it is a consumer group like ingest â€” but there is no reason to. Its
+# work is bounded by the flush interval rather than by throughput, retention runs behind a
+# Postgres advisory lock precisely so replicas do not race to drop the same partition, and
+# `refresh_workspace_windows()` is a whole-table recompute that gets no faster with two
+# processes running it. A second replica would add rebalances and contention to buy nothing
+# measurable, so it stays at one until something measures otherwise.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aggregator
+  namespace: shortly
+  labels: { app.kubernetes.io/name: aggregator }
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/name: aggregator }
+  ports:
+    - { name: http, port: 8082, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aggregator
+  namespace: shortly
+  labels: { app.kubernetes.io/name: aggregator }
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: { app.kubernetes.io/name: aggregator }
+  strategy:
+    # Recreate, not RollingUpdate. With one replica a rolling update briefly runs two
+    # aggregators against the same consumer group and the same rollup rows; the upserts are
+    # safe, but the second process exists only to be rebalanced away seconds later.
+    type: Recreate
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: aggregator }
+      annotations:
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '8082'
+    spec:
+      # The open window is in memory and is flushed on SIGTERM. Anything accumulated but
+      # not yet written would otherwise be lost â€” recoverable, since click_events is the
+      # source of truth, but only by a rebuild nobody wants to run.
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        # Numeric, not the image's `USER node`. The kubelet cannot verify that a *named*
+        # user is non-root — it has no way to resolve the name inside the image — so
+        # `runAsNonRoot: true` alone fails the container with CreateContainerConfigError.
+        # 1000 is the node image's `node` user.
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: aggregator
+          image: shortly-aggregator:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - { name: http, containerPort: 8082 }
+          envFrom:
+            - configMapRef: { name: shortly-config }
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: DATABASE_URL } }
+            - name: OTEL_SERVICE_NAME
+              value: shortly-aggregator
+            - name: AGGREGATOR_FLUSH_INTERVAL_MS
+              value: '2000'
+            - name: RETENTION_ENABLED
+              value: 'true'
+          readinessProbe:
+            httpGet: { path: /health/live, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            failureThreshold: 4
+          resources:
+            requests: { cpu: 150m, memory: 192Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ['ALL'] }

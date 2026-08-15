@@ -1,0 +1,213 @@
+# prometheus-adapter: serves custom.metrics.k8s.io and external.metrics.k8s.io from PromQL.
+#
+# Chosen over KEDA, which is the other obvious answer for "scale on Kafka lag". KEDA is
+# three pods and creates HPAs indirectly from ScaledObjects; this is one pod and produces
+# the literal `HorizontalPodAutoscaler` with `type: External` that the brief asks for. On a
+# VM already running a three-node cluster, two extra pods is a real cost, and the
+# indirection would obscure the thing being demonstrated. See docs/adr/0013.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-adapter
+  namespace: shortly
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: shortly-prometheus-adapter
+rules:
+  - apiGroups: ['']
+    resources: ['namespaces', 'pods', 'services']
+    verbs: ['get', 'list', 'watch']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: shortly-prometheus-adapter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: shortly-prometheus-adapter
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-adapter
+    namespace: shortly
+---
+# Lets the adapter authenticate the API server's requests to it. Without this the
+# aggregation layer reaches the adapter and is rejected, which surfaces as an HPA stuck on
+# "unable to fetch metrics" with nothing wrong in the adapter's own logs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shortly-prometheus-adapter-auth-reader
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-adapter
+    namespace: shortly
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: shortly-prometheus-adapter-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-adapter
+    namespace: shortly
+---
+# Lets any HPA controller read the metrics this adapter serves.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: shortly-metrics-reader
+rules:
+  - apiGroups: ['custom.metrics.k8s.io', 'external.metrics.k8s.io']
+    resources: ['*']
+    verbs: ['get', 'list']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: shortly-hpa-metrics-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: shortly-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: horizontal-pod-autoscaler
+    namespace: kube-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-adapter-config
+  namespace: shortly
+data:
+  config.yaml: |
+    # Custom metrics: attached to a Kubernetes object, addressed per pod.
+    rules:
+      - seriesQuery: 'shortly_redirect_duration_seconds_count{namespace!="",pod!=""}'
+        resources:
+          overrides:
+            namespace: { resource: namespace }
+            pod: { resource: pod }
+        name:
+          as: shortly_redirect_rps
+        # The rate, per pod. `<<.Series>>` and `<<.LabelMatchers>>` are substituted by the
+        # adapter with the series name and whatever the HPA is asking about.
+        #
+        # outcome="redirect" on purpose: unfiltered, this counts 404s from scanner traffic,
+        # which are answered from the negative cache and are far cheaper than a redirect.
+        # A keyspace scan would then look like load worth scaling for.
+        metricsQuery: 'sum(rate(<<.Series>>{outcome="redirect",<<.LabelMatchers>>}[1m])) by (<<.GroupBy>>)'
+
+    # External metrics: not attached to any object. Consumer lag is a property of the
+    # topic and the group, not of any pod, so it cannot honestly be a custom (per-pod)
+    # metric — the adapter would have to invent a pod to attribute it to.
+    externalRules:
+      - seriesQuery: 'shortly_consumer_lag_messages{group!=""}'
+        resources:
+          overrides:
+            namespace: { resource: namespace }
+        name:
+          as: shortly_consumer_lag
+        metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-adapter
+  namespace: shortly
+  labels: { app.kubernetes.io/name: prometheus-adapter }
+spec:
+  selector: { app.kubernetes.io/name: prometheus-adapter }
+  ports:
+    - { name: https, port: 443, targetPort: 6443 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus-adapter
+  namespace: shortly
+  labels: { app.kubernetes.io/name: prometheus-adapter }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: prometheus-adapter }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: prometheus-adapter }
+    spec:
+      serviceAccountName: prometheus-adapter
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: prometheus-adapter
+          image: registry.k8s.io/prometheus-adapter/prometheus-adapter:v0.12.0
+          args:
+            - --cert-dir=/tmp/cert
+            - --secure-port=6443
+            - --prometheus-url=http://prometheus.shortly.svc:9090/
+            - --metrics-relist-interval=30s
+            - --config=/etc/adapter/config.yaml
+            - --v=4
+          ports:
+            - { name: https, containerPort: 6443 }
+          volumeMounts:
+            - { name: config, mountPath: /etc/adapter }
+            - { name: tmp, mountPath: /tmp }
+          readinessProbe:
+            httpGet: { path: /readyz, port: https, scheme: HTTPS }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: config
+          configMap: { name: prometheus-adapter-config }
+        - name: tmp
+          emptyDir: {}
+---
+# Registers the adapter into the aggregation layer. From here on, `kubectl get
+# --raw /apis/custom.metrics.k8s.io/v1beta1` is answered by the pod above.
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1beta1.custom.metrics.k8s.io
+spec:
+  service:
+    name: prometheus-adapter
+    namespace: shortly
+  group: custom.metrics.k8s.io
+  version: v1beta1
+  # The adapter mints its own self-signed serving certificate into --cert-dir on startup.
+  # Wiring a CA for a metrics endpoint inside one cluster would be ceremony; the honest
+  # note is that this is skipped, not that it is secured.
+  insecureSkipTLSVerify: true
+  groupPriorityMinimum: 100
+  versionPriority: 100
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1beta1.external.metrics.k8s.io
+spec:
+  service:
+    name: prometheus-adapter
+    namespace: shortly
+  group: external.metrics.k8s.io
+  version: v1beta1
+  insecureSkipTLSVerify: true
+  groupPriorityMinimum: 100
+  versionPriority: 100

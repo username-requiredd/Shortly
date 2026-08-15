@@ -1,0 +1,53 @@
+# redis-stack-server, not plain redis: the Phase 2 existence pre-check needs RedisBloom.
+#
+# No persistence, matching compose. That is not laziness — it is the configuration the
+# Phase 2 chaos test was written against, and it is why `enableBloomIfReady` exists: a
+# restarted Redis comes back empty, and a Bloom filter that answers "definitely absent" for
+# every code in the database would 404 the entire link catalogue. Running it persistent
+# here would quietly stop exercising that path.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: shortly
+  labels: { app.kubernetes.io/name: redis }
+spec:
+  selector: { app.kubernetes.io/name: redis }
+  ports:
+    - { name: redis, port: 6379, targetPort: 6379 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: shortly
+  labels: { app.kubernetes.io/name: redis }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: redis }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: redis }
+    spec:
+      containers:
+        - name: redis
+          image: redis/redis-stack-server:7.4.0-v3
+          env:
+            - name: REDIS_ARGS
+              value: '--appendonly no --save "" --maxmemory 512mb --maxmemory-policy allkeys-lru'
+          ports:
+            - { name: redis, containerPort: 6379 }
+          readinessProbe:
+            exec: { command: ['sh', '-c', 'redis-cli ping | grep -q PONG'] }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: 6379 }
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 768Mi }

@@ -1,0 +1,79 @@
+# Redpanda, single node. ADR 0007: chosen over RabbitMQ for RAM footprint, and that reason
+# is sharper here than it was in compose — this VM is now also running a Kubernetes control
+# plane, and a JVM broker's floor would come out of the pods.
+#
+# A StatefulSet because the broker has identity and a data directory; `--memory=700M` is a
+# hard allocation Redpanda respects, so the container limit above it is headroom for the
+# allocator rather than a number the process will grow into.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redpanda
+  namespace: shortly
+  labels: { app.kubernetes.io/name: redpanda }
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/name: redpanda }
+  ports:
+    - { name: kafka, port: 9092, targetPort: 9092 }
+    - { name: admin, port: 9644, targetPort: 9644 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redpanda
+  namespace: shortly
+  labels: { app.kubernetes.io/name: redpanda }
+spec:
+  serviceName: redpanda
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: redpanda }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: redpanda }
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: redpanda
+          image: redpandadata/redpanda:v24.2.18
+          args:
+            - redpanda
+            - start
+            - --smp=1
+            - --memory=700M
+            - --overprovisioned
+            - --node-id=0
+            - --check=false
+            # One listener, not compose's two. There is no host tooling to satisfy here:
+            # everything that speaks Kafka is a pod, and it reaches the broker through the
+            # headless Service. A second advertised listener would be a way to get this
+            # wrong for no benefit.
+            - --kafka-addr=internal://0.0.0.0:9092
+            - --advertise-kafka-addr=internal://redpanda-0.redpanda.shortly.svc.cluster.local:9092
+            - --rpc-addr=0.0.0.0:33145
+            - --advertise-rpc-addr=redpanda-0.redpanda.shortly.svc.cluster.local:33145
+            - --mode=dev-container
+          ports:
+            - { name: kafka, containerPort: 9092 }
+            - { name: admin, containerPort: 9644 }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/redpanda/data }
+          readinessProbe:
+            exec:
+              command: ['sh', '-c', 'rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"']
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 12
+          resources:
+            requests: { cpu: 200m, memory: 896Mi }
+            limits: { memory: 1280Mi }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ['ReadWriteOnce']
+        resources:
+          requests:
+            storage: 4Gi

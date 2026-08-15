@@ -1,0 +1,109 @@
+# Postgres as a StatefulSet with a real PVC.
+#
+# Not a Deployment with an emptyDir. A database that loses its data on reschedule teaches
+# the wrong thing about what a StatefulSet is for, and the migration Job would then have to
+# be idempotent-by-luck rather than by design.
+#
+# Deliberately *not* the compose stack's Postgres. That one holds the 50M-row click table
+# from Phase 5 and its numbers belong to that stack; this one starts empty and is filled by
+# the migration Job plus `pnpm seed`. The two are not comparable and docs/kubernetes.md
+# says so where the numbers are.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: shortly
+  labels: { app.kubernetes.io/name: postgres }
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/name: postgres }
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: shortly
+  labels: { app.kubernetes.io/name: postgres }
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: postgres }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: postgres }
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          args:
+            - postgres
+            # Kept from compose so the query-shape evidence in
+            # docs/database-optimization.md remains reproducible here.
+            - -c
+            - shared_preload_libraries=pg_stat_statements
+            - -c
+            - pg_stat_statements.track=all
+            - -c
+            - track_io_timing=on
+            # 512 MB, not compose's 2 GB. That value was tuned for a 50M-row bulk load on a
+            # VM running nothing else; here the same VM is also running a three-node
+            # Kubernetes cluster, and taking 2 GB for a buffer cache over a dataset that
+            # fits in a fraction of it would come straight out of the pods being scheduled.
+            - -c
+            - shared_buffers=512MB
+            - -c
+            - effective_cache_size=1536MB
+            - -c
+            - work_mem=16MB
+            - -c
+            - max_connections=200
+            - -c
+            - random_page_cost=1.1
+          env:
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: POSTGRES_USER } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: POSTGRES_PASSWORD } }
+            - name: POSTGRES_DB
+              valueFrom: { configMapKeyRef: { name: shortly-config, key: POSTGRES_DB } }
+            # The image refuses to initialise into a non-empty directory, and a PVC mounted
+            # at /var/lib/postgresql/data arrives holding lost+found on some provisioners.
+            # A subdirectory sidesteps it; kind's local-path provisioner does not need this,
+            # but the manifest should not only work on kind.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+          readinessProbe:
+            exec:
+              command: ['sh', '-c', 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"']
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            # Deliberately weaker than the readiness probe and much more patient. A
+            # liveness probe that runs a query will restart a database that is merely busy,
+            # which converts a slow minute into an outage plus a crash recovery.
+            tcpSocket: { port: 5432 }
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 200m, memory: 768Mi }
+            limits: { memory: 1536Mi }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ['ReadWriteOnce']
+        resources:
+          requests:
+            storage: 8Gi

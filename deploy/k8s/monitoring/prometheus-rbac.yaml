@@ -1,0 +1,34 @@
+# Prometheus needs to read the API server to discover what to scrape. Read-only, and only
+# the four object kinds its service discovery actually consults.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: shortly
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: shortly-prometheus
+rules:
+  - apiGroups: ['']
+    resources: ['nodes', 'services', 'endpoints', 'pods']
+    verbs: ['get', 'list', 'watch']
+  - apiGroups: ['']
+    resources: ['configmaps']
+    verbs: ['get']
+  # No `secrets`. Prometheus has no business reading them, and the scrape configs here use
+  # no bearer tokens beyond its own service account.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: shortly-prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: shortly-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: shortly

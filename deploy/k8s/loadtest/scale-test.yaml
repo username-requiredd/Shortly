@@ -1,0 +1,100 @@
+# Drives the redirect service hard enough to make the HPA act, from inside the cluster.
+#
+# In-cluster, and that is not incidental. D12 says load generators never reach the service
+# through Docker Desktop's published-port proxy, and here there would be two hops to cross —
+# the kind node's port mapping and then ingress-nginx. Both would be measured instead of the
+# service, and the HPA scales on what the *service* reports, so a generator that saturates
+# the ingress produces a flat metric and a scaling test that proves nothing.
+#
+# This talks to the redirect Service directly on the pod network.
+#
+#   kubectl apply -k deploy/k8s/loadtest
+#   kubectl create job -n shortly --from=cronjob/... # no: see the Job below
+#   kubectl get hpa -n shortly -w
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scale-test-script
+  namespace: shortly
+data:
+  scale-test.js: |
+    import http from 'k6/http';
+    import { check } from 'k6';
+
+    // constant-arrival-rate, per D13. A closed-loop executor would slow down exactly when
+    // the service did, so the offered load would fall as pods saturated and the HPA would
+    // see a metric that flattens for the wrong reason.
+    export const options = {
+      scenarios: {
+        ramp: {
+          executor: 'ramping-arrival-rate',
+          startRate: 200,
+          timeUnit: '1s',
+          preAllocatedVUs: 100,
+          maxVUs: 600,
+          stages: [
+            { target: 400, duration: '30s' },
+            // Past 2 pods x 800 rps, which is where the HPA has to react.
+            { target: 2200, duration: '90s' },
+            { target: 2200, duration: '150s' },
+            { target: 200, duration: '30s' },
+          ],
+        },
+      },
+      // Thresholds, not just output: a scale test that "passes" while returning 500s has
+      // measured the error path.
+      thresholds: {
+        'http_req_failed{expected_response:true}': ['rate<0.01'],
+      },
+    };
+
+    const TARGET = __ENV.TARGET || 'http://redirect:8080';
+    const CODE = __ENV.CODE;
+
+    export default function () {
+      // `tags: { name: ... }` is mandatory in this repo — see bench/README.md. Without it
+      // k6 tags every request with its URL, and the short code in the path turns each one
+      // into its own time series. That corrupted the entire Phase 1 baseline.
+      const res = http.get(`${TARGET}/${CODE}`, {
+        redirects: 0,
+        tags: { name: 'redirect' },
+      });
+      check(res, { 'is 302': (r) => r.status === 302 });
+    }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: scale-test
+  namespace: shortly
+  labels: { app.kubernetes.io/name: scale-test }
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: scale-test }
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: k6
+          image: grafana/k6:0.55.0
+          args: ['run', '/scripts/scale-test.js']
+          env:
+            - name: TARGET
+              value: http://redirect:8080
+            # Set by tools/k8s-scale-test.ps1, which creates a link first. A hard-coded
+            # code would 404 against a freshly migrated database and the run would measure
+            # the negative-cache path at full speed.
+            - name: CODE
+              value: REPLACE_ME
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts }
+          resources:
+            # Generating 2,200 rps costs real CPU, and if the generator is throttled it
+            # silently offers less load than it reports. This is why the request is larger
+            # than the service's.
+            requests: { cpu: 500m, memory: 256Mi }
+            limits: { memory: 512Mi }
+      volumes:
+        - name: scripts
+          configMap: { name: scale-test-script }

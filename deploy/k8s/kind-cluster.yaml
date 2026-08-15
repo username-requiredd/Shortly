@@ -1,0 +1,37 @@
+# kind cluster for Phase 7c. D5: a real cluster with manifests actually applied, not a
+# directory of YAML nobody has run.
+#
+#   kind create cluster --config deploy/k8s/kind-cluster.yaml
+#
+# Three nodes, not one. A single-node cluster will happily schedule every replica of a
+# Deployment onto the same kubelet, which makes a PodDisruptionBudget meaningless and makes
+# `podAntiAffinity` a no-op that looks like it works. Two workers is the smallest topology
+# where "spread the redirect pods out" is a claim that can be false.
+#
+# The control plane is tainted by default and stays that way: workloads land on the workers,
+# which is what makes a drain of one worker an interesting thing to do rather than an
+# outage.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: shortly
+
+nodes:
+  - role: control-plane
+    # ingress-nginx's kind manifest schedules onto this label, so the ingress controller
+    # lands on the node whose ports are published to the host.
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+    extraPortMappings:
+      # 8088 rather than 80: this is a developer laptop and 80 is both privileged-adjacent
+      # and frequently taken. Everything reaches the cluster through the ingress on this
+      # one port, which is the point of having an ingress at all.
+      - containerPort: 80
+        hostPort: 8088
+        protocol: TCP
+
+  - role: worker
+  - role: worker

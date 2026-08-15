@@ -1,0 +1,18 @@
+# ingress-nginx, pinned and patched.
+#
+#   kubectl apply -k deploy/k8s/ingress-nginx
+#
+# The upstream kind provider manifest is taken as-is and patched rather than vendored: a
+# 700-line copy of somebody else's controller in this repo would be a thing nobody updates
+# and nobody reads. Pinned to a tag, not to `main`, so the cluster is reproducible.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.13.1/deploy/static/provider/kind/deploy.yaml
+
+patches:
+  - path: controller-placement.yaml
+    target:
+      kind: Deployment
+      name: ingress-nginx-controller

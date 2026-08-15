@@ -1,0 +1,106 @@
+# Steady traffic through a rolling restart. Answers one question: does a deploy drop
+# requests?
+#
+# The two mechanisms under test are in deploy/k8s/base/redirect.yaml and they are easy to
+# get wrong in ways that look fine:
+#
+#   maxUnavailable: 0    — never take a pod out before its replacement is ready
+#   preStop: sleep 5     — keep serving while the endpoint removal propagates
+#
+# Without the preStop hook the pod stops listening the instant it is signalled, while
+# kube-proxy and ingress-nginx are still routing to it from an Endpoints list that has not
+# caught up. The failure is small, brief and entirely invisible unless something is holding
+# traffic on the service at the moment of the rollout — which is what this Job is for.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: drain-test-script
+  namespace: shortly
+data:
+  drain-test.js: |
+    import http from 'k6/http';
+    import { check } from 'k6';
+
+    export const options = {
+      scenarios: {
+        steady: {
+          // A modest, constant arrival rate: this is not a capacity test. Offering more
+          // load than the service can serve would produce failures that have nothing to do
+          // with the rollout and would make the result unreadable.
+          executor: 'constant-arrival-rate',
+          rate: 300,
+          timeUnit: '1s',
+          duration: '150s',
+          preAllocatedVUs: 60,
+          maxVUs: 200,
+        },
+      },
+      thresholds: {
+        // The whole assertion. A single dropped request fails the run.
+        //
+        // `abortOnFail` is off deliberately: if this does break, the interesting output is
+        // *when* during the rollout it broke and how many, which an early abort throws away.
+        http_req_failed: [{ threshold: 'rate==0', abortOnFail: false }],
+        'checks{kind:redirect}': ['rate==1.00'],
+      },
+    };
+
+    const TARGET = __ENV.TARGET || 'http://redirect:8080';
+    const CODE = __ENV.CODE;
+
+    // A browser user-agent is not enough to look like a browser, and this test learned it
+    // the same way the Playwright suite did in Phase 6. k6's default request sends no
+    // Accept-Language, which the Phase 4 classifier flags as `no_accept_language` — the
+    // signature of an API client spoofing a UA string. The clicks are still written, but
+    // every analytics endpoint defaults to ?include_bots=false, so they are filtered back
+    // out and the drain assertion below reads zero clicks against a pipeline that lost
+    // nothing.
+    //
+    // The first run of this test did exactly that: 45,001 requests served, 0 dropped,
+    // "clicks visible in analytics: 0". The classifier was right and the check was wrong.
+    const HEADERS = {
+      'user-agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'accept-language': 'en-GB,en;q=0.9',
+      accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    };
+
+    export default function () {
+      const res = http.get(`${TARGET}/${CODE}`, {
+        redirects: 0,
+        headers: HEADERS,
+        tags: { name: 'redirect' },
+      });
+      check(res, { 'is 302': (r) => r.status === 302 }, { kind: 'redirect' });
+    }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: drain-test
+  namespace: shortly
+  labels: { app.kubernetes.io/name: drain-test }
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: drain-test }
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: k6
+          image: grafana/k6:0.55.0
+          args: ['run', '/scripts/drain-test.js']
+          env:
+            - name: TARGET
+              value: http://redirect:8080
+            - name: CODE
+              value: REPLACE_ME
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts }
+          resources:
+            requests: { cpu: 200m, memory: 192Mi }
+            limits: { memory: 384Mi }
+      volumes:
+        - name: scripts
+          configMap: { name: drain-test-script }

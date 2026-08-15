@@ -1,0 +1,61 @@
+# Non-secret configuration, shared by every service.
+#
+# Split from the Secret on the ordinary boundary: things you would print in a bug report
+# live here, things you would not live there. The split is real even though every value in
+# both is a local development value — a config layout that only becomes correct in
+# production is a config layout nobody will fix in production.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shortly-config
+  namespace: shortly
+data:
+  NODE_ENV: production
+
+  # Service DNS inside the namespace. No host ports anywhere: nothing in the cluster
+  # reaches another component through the ingress.
+  KAFKA_BROKERS: redpanda:9092
+  REDIS_URL: redis://redis:6379
+
+  # PgBouncer is deliberately absent from the cluster. §17.7 measured it as a win only from
+  # 50 client connections up, and each pod here runs a pool of 10 against a single Postgres
+  # — adding a pooler would be adding a hop to beat a problem the deployment does not have
+  # yet. It comes back when the redirect HPA ceiling goes up. See docs/kubernetes.md.
+  POSTGRES_HOST: postgres
+  POSTGRES_DB: shortly
+
+  PUBLIC_BASE_URL: http://go.shortly.localtest.me:8088
+  SHORT_URL_BASE: http://go.shortly.localtest.me:8088
+
+  # Observability. Tracing points at the compose stack's Jaeger if it happens to be up;
+  # unset here, so the cluster runs with metrics only unless someone opts in.
+  OTEL_TRACES_SAMPLER_ARG: '0.05'
+
+  MINIO_ENDPOINT: minio
+  MINIO_PORT: '9000'
+  MINIO_BUCKET: shortly-qr
+
+  # The ingress terminates in front of every pod, so `request.ip` is the ingress controller
+  # unless the pod is told otherwise. This is the hazard ADR 0006 documented and Phase 3
+  # found the hard way: with trustProxy off, the whole fleet's traffic shares one per-IP
+  # counter and the limiter throttles everyone at once. ingress-nginx sets a trustworthy
+  # X-Forwarded-For, and it is the only hop in front of these pods.
+  TRUST_PROXY: 'true'
+
+  # 20,000 per minute is ~333 rps from one address, which is a defensible per-IP ceiling
+  # and completely wrong for this cluster — because the thing most likely to arrive from a
+  # single address here is the scale test, which runs as one pod on the pod network and
+  # therefore *is* one client.
+  #
+  # The first run of deploy/k8s/loadtest at 20,000 was refused 53% of the time: the limiter
+  # throttled the load generator, `outcome="redirect"` never rose above half the offered
+  # rate, and the HPA correctly declined to scale for traffic the service was rejecting.
+  # This is the third time in this project that a per-IP limiter has silently measured
+  # itself — Phase 3's cold-start benchmark and Phase 7b's histogram benchmark were the
+  # others — which is why the comment is this long.
+  #
+  # 400,000/min (~6,600 rps) is above anything this hardware can serve, so the limiter is
+  # present and configured but is not the binding constraint on a capacity test.
+  REDIRECT_RATE_LIMIT: '400000'
+  REDIRECT_RATE_LIMIT_WINDOW_SECONDS: '60'
+  REDIRECT_LOG_SAMPLE_EVERY: '1000'

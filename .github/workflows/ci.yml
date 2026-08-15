@@ -32,6 +32,39 @@ jobs:
       # correctness depend on task ordering. It should not.
       - run: pnpm install --frozen-lockfile
 
+      # Two encoding traps, both hit for real in Phase 7c on a Windows host.
+      #
+      # A UTF-8 BOM on package.json makes eslint fail with "Invalid package.json in
+      # package.json", which names the file and says nothing about the three invisible
+      # bytes at the front of it. PowerShell's `Set-Content -Encoding utf8` writes one by
+      # default, so it takes one careless edit.
+      #
+      # And a non-ASCII character inside a double-quoted string in a .ps1 breaks parsing:
+      # `powershell -File` reads the file as ANSI, where a UTF-8 em dash decodes to a byte
+      # CP1252 renders as a smart quote, which opens a string that is never closed. The
+      # scripts are BOM-stamped on purpose — that is what tells PowerShell they are UTF-8 —
+      # so they are excluded from the BOM check and covered by the ASCII one instead.
+      - name: Encoding check
+        run: |
+          fail=0
+          while IFS= read -r f; do
+            case "$f" in *.ps1) continue;; esac
+            if head -c3 "$f" | grep -q $'\xEF\xBB\xBF'; then
+              echo "::error file=$f::file starts with a UTF-8 BOM"
+              fail=1
+            fi
+          done < <(git ls-files '*.json' '*.yml' '*.yaml' '*.ts' '*.tsx' '*.mjs' '*.md' 'apps/*/Dockerfile')
+
+          while IFS= read -r f; do
+            if LC_ALL=C grep -nP '[^\x00-\x7F]' "$f" >/dev/null; then
+              echo "::error file=$f::PowerShell scripts must be ASCII-only"
+              LC_ALL=C grep -nP '[^\x00-\x7F]' "$f" | head -5
+              fail=1
+            fi
+          done < <(git ls-files '*.ps1')
+
+          exit $fail
+
       - name: Format check
         run: pnpm format:check
 

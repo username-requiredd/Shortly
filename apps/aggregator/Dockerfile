@@ -1,6 +1,6 @@
-﻿# Build context is the repo root. See apps/redirect/Dockerfile for why this is a single
-# stage for now.
-FROM node:22-alpine
+# Build context is the repo root. Two stages since Phase 7c — see apps/redirect/Dockerfile
+# for the measurement that motivated it.
+FROM node:22-alpine AS build
 
 RUN corepack enable
 # Fetch the pinned pnpm in its own layer, rather than letting corepack download it lazily
@@ -41,8 +41,18 @@ RUN pnpm --filter @shortly/events build \
   && pnpm --filter @shortly/observability build \
   && pnpm --filter @shortly/aggregator build
 
+# See apps/redirect/Dockerfile for what this leaves behind and why.
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+  pnpm deploy --filter @shortly/aggregator --prod --store-dir /pnpm/store /out
+
+# ---------------------------------------------------------------------------------------
+FROM node:22-alpine AS runtime
+
+WORKDIR /app
+COPY --from=build --chown=node:node /out ./
+
 ENV NODE_ENV=production
 EXPOSE 8082
 
 USER node
-CMD ["node", "apps/aggregator/dist/main.js"]
+CMD ["node", "dist/main.js"]

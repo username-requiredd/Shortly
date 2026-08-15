@@ -1,0 +1,60 @@
+# One entry point, three hostnames.
+#
+# Host-based rather than path-based routing, because path-based cannot work here: the
+# redirect service owns `/:code` at the root, and so does the dashboard. Prefixing short
+# codes with `/r/` to make paths fit would make every printed link longer to satisfy an
+# ingress, which is the tail wagging the dog.
+#
+# `*.localtest.me` resolves to 127.0.0.1 from public DNS, so this works with no hosts-file
+# edit and no `--resolve` flag. Port 8088 is the kind node's published port; see
+# deploy/k8s/kind-cluster.yaml.
+#
+#   http://go.shortly.localtest.me:8088/<code>   redirect
+#   http://api.shortly.localtest.me:8088/        api
+#   http://app.shortly.localtest.me:8088/        dashboard
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shortly
+  namespace: shortly
+  annotations:
+    # A redirect response is small and the click event is fired before it is written, so
+    # there is nothing to buffer and nothing that benefits from waiting.
+    nginx.ingress.kubernetes.io/proxy-buffering: 'off'
+    # Well under the 45 s termination grace period: a request that outlives the pod it was
+    # routed to is exactly what preStop exists to prevent.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: '30'
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: go.shortly.localtest.me
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: redirect
+                port: { name: http }
+
+    - host: api.shortly.localtest.me
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api
+                port: { name: http }
+
+    - host: app.shortly.localtest.me
+      http:
+        paths:
+          # The dashboard calls the API through its own origin — next.config.ts rewrites
+          # /api to the API service — so this host needs one backend, not two.
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port: { name: http }

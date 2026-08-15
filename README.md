@@ -227,6 +227,50 @@ tables are in [BENCHMARKS.md](docs/BENCHMARKS.md#phase-7b--what-observability-co
 [observability.md](docs/observability.md) explains the design and
 [RUNBOOK.md](docs/RUNBOOK.md) says what to do when an alert fires.
 
+## Running it on Kubernetes
+
+```powershell
+pnpm k8s:up          # kind cluster, images loaded, everything applied
+```
+
+A real three-node `kind` cluster with the manifests actually applied — not a directory of
+YAML nobody has run. Dashboard at `app.shortly.localtest.me:8088`, API at `api.`, redirects
+at `go.` (`*.localtest.me` resolves to 127.0.0.1, so no hosts-file edit).
+
+Two things are worth more than the manifest count.
+
+**Both autoscalers scale on the metrics Phase 7b built**, not on CPU — which here tracks the
+cache hit ratio as much as it tracks load, so scaling on it means scaling after latency has
+already gone. prometheus-adapter serves `shortly_redirect_rps` as a per-pod custom metric and
+`shortly_consumer_lag` as an external one ([ADR 0013](docs/adr/0013-prometheus-adapter-over-keda.md)).
+`pnpm k8s:scale-test` drives it and watches:
+
+```
+141s   940585m/800   desired 3   ready 2   <- SuccessfulRescale
+152s   1009/800      desired 3   ready 3
+       477704 requests, 0 failed, 100% 302
+```
+
+**A rolling restart drops nothing** — neither requests nor click events. `maxUnavailable: 0`
+plus a `preStop: sleep 5`, because SIGTERM and endpoint removal are concurrent rather than
+ordered: the pod stops listening the instant it is signalled while the ingress is still
+routing to it. `pnpm k8s:drain-test` asserts it with a k6 threshold of `rate==0`:
+
+```
+45001 requests across a rollout, 0 dropped, rollout completed in 9s
+requests served (302): 45001    click events written: 45001
+```
+
+Migrations run as a Job and never on app boot, so starting a replica cannot race a schema
+change. The Job uses the API image deliberately: the three pipeline images are two-stage
+builds carrying only their production closure, so the Prisma CLI is correctly absent from
+them. That slimming — pulled forward in 7c because a 1 GB image cost 97 s per `kind load` —
+took redirect from **1.05 GB to 313 MB**, and exposed a real bug on the way: `zod` was a
+devDependency that `config.ts` imports at runtime.
+
+[docs/kubernetes.md](docs/kubernetes.md) has the layout, the numbers, and a section on the
+four things that applied cleanly, reported no error, and did not work.
+
 ## Quickstart
 
 Requires **Node 22**, **pnpm 9**, and **Docker**.
@@ -262,7 +306,11 @@ packages/
   db/             Prisma schema, migrations, SQL that Prisma cannot express
   observability/  Metric definitions, tuned buckets, OTel bootstrap, Kafka propagation
 bench/            k6 scripts and the measurement protocol
-deploy/           Prometheus rules, Alertmanager routing, Grafana provisioning + dashboards
+deploy/
+  prometheus/     Recording and alert rules
+  alertmanager/   Routing and inhibition
+  grafana/        Provisioning + the two committed dashboards
+  k8s/            kind config, kustomize bases, HPAs, load-test Jobs
 docs/
   adr/            Architecture decision records
 ```

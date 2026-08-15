@@ -1,0 +1,65 @@
+# Migrations run as a Job. Never on app boot.
+#
+# The rule this enforces: starting a second replica must not be able to race a schema
+# change. `prisma migrate deploy` takes an advisory lock, so two concurrent runs are safe
+# from corruption — but "safe from corruption" is not the property wanted. What is wanted is
+# that a rollout of four redirect pods does not have four processes with an opinion about
+# the schema, and that a migration failure is a failed Job someone can look at rather than
+# a CrashLoopBackOff that looks like an application bug.
+#
+# The Job uses the **api** image on purpose. The three pipeline images are two-stage builds
+# holding only their production dependency closure, and the Prisma CLI is a build-time tool
+# that is correctly absent from them. Shipping a migration tool into the runtime image of a
+# service that must never migrate would undo the separation this Job exists to create.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: shortly-migrate
+  namespace: shortly
+  labels: { app.kubernetes.io/name: migrate }
+spec:
+  # Retry a few times: on a cold cluster the Job is frequently scheduled before Postgres
+  # has finished its first initdb, and that is a wait, not a failure.
+  backoffLimit: 6
+  # Kept around long enough to read the logs of the run that mattered, then collected.
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: migrate }
+    spec:
+      restartPolicy: Never
+      initContainers:
+        # Waits for Postgres rather than relying on the backoff to paper over it. A Job
+        # whose first four attempts fail on connection refused produces a red Job status
+        # and a confusing log for what is a completely normal cold start.
+        - name: wait-for-postgres
+          image: postgres:17-alpine
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -h postgres -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; do
+                echo "waiting for postgres"; sleep 2
+              done
+          env:
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: POSTGRES_USER } }
+            - name: POSTGRES_DB
+              valueFrom: { configMapKeyRef: { name: shortly-config, key: POSTGRES_DB } }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+      containers:
+        - name: migrate
+          image: shortly-api:latest
+          imagePullPolicy: IfNotPresent
+          workingDir: /repo/packages/db
+          # `migrate deploy`, never `migrate dev`: deploy applies committed migrations and
+          # nothing else. `dev` would happily invent one from a schema drift, which is a
+          # thing that must not be possible outside a developer's own machine.
+          command: ['pnpm', 'exec', 'prisma', 'migrate', 'deploy']
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: DATABASE_URL } }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 768Mi }

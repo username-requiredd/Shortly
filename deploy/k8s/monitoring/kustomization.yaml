@@ -1,0 +1,30 @@
+# The autoscaling plane: Prometheus, the adapter that turns its PromQL into Kubernetes
+# metrics APIs, and the two HPAs that consume them.
+#
+#   kubectl apply -k deploy/k8s/monitoring
+#
+# Separate from base/ because it has a different failure mode and a different lifecycle.
+# The application runs perfectly well without it — the HPAs are the only thing that stops
+# working, and a Deployment with no HPA simply keeps the replica count it has. Keeping it
+# out of base/ means a broken metrics pipeline cannot stop a deploy.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Deliberately NO `namespace:` field here, unlike base/.
+#
+# `namespace:` rewrites the namespace of *every* namespaced resource, and one resource in
+# this directory has to live somewhere else: the RoleBinding granting the adapter read
+# access to `extension-apiserver-authentication` must be in kube-system, because that is
+# where the ConfigMap is. Setting a blanket namespace silently relocated it to `shortly`,
+# where it bound nothing, and the adapter crash-looped on
+# `configmaps "extension-apiserver-authentication" is forbidden` — an RBAC error whose
+# cause is in a completely different file from the one it names.
+#
+# Every resource in here declares its own namespace instead.
+
+resources:
+  - prometheus-rbac.yaml
+  - prometheus-config.yaml
+  - prometheus.yaml
+  - prometheus-adapter.yaml
+  - hpa.yaml

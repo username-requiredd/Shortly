@@ -1,0 +1,56 @@
+# MinIO for QR bytes. A QR is an immutable blob addressed by the hash of its render
+# parameters, which is what object storage is for and what a row in a transactional
+# database is not.
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: shortly
+  labels: { app.kubernetes.io/name: minio }
+spec:
+  selector: { app.kubernetes.io/name: minio }
+  ports:
+    - { name: s3, port: 9000, targetPort: 9000 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  namespace: shortly
+  labels: { app.kubernetes.io/name: minio }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: minio }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: minio }
+    spec:
+      containers:
+        - name: minio
+          image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+          args: ['server', '/data']
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: MINIO_ROOT_USER } }
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: MINIO_ROOT_PASSWORD } }
+          ports:
+            - { name: s3, containerPort: 9000 }
+          readinessProbe:
+            httpGet: { path: /minio/health/ready, port: 9000 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 192Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+      volumes:
+        # emptyDir, unlike Postgres and Redpanda, and the difference is the point: every
+        # object in here is content-addressed and regenerable from its render parameters.
+        # Losing the bucket costs one re-render per QR, so paying for a PVC would be paying
+        # to persist a cache.
+        - name: data
+          emptyDir: { sizeLimit: 1Gi }

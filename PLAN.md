@@ -4,9 +4,10 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 7b complete — container builds unblocked, and metrics, tracing,
-dashboards and alerting all landed and verified against the containerised stack. Next up:
-7c — Kubernetes, then 7d — load tests and docs.
+**Status:** Phase 7c complete — a real kind cluster with the manifests applied, both HPAs
+scaling on the Phase 7b metrics, migrations as a Job, and a rolling restart proved to drop
+neither requests nor click events. Next up: 7d — load tests, the scaling curve with its
+bottleneck analysis, threat model, README rewrite.
 
 Phase 7 was split into four slices at the start of the 7a session: it carries ~15 top-level
 items, a 17-item §17 checklist, a 4-item §19 checklist and three documents, which is not one
@@ -598,12 +599,36 @@ is believed to be broken.
 | Tracing overhead         | p99 11.3 ms off → 21.7 ms at 5% → 32.2 ms at 100%                                                        |
 | e2e against containers   | **3/3 pass**                                                                                             |
 
-### Phase 7c, 7d — remaining
+### Phase 7c — Kubernetes ✅
 
-- [ ] `kind` cluster; deployments/services/HPAs/PDBs/configmaps/ingress **actually applied**
-- [ ] Redirect HPA on RPS (custom metric), ingest HPA on consumer lag
-- [ ] `preStop` + `terminationGracePeriodSeconds` long enough to drain the buffer
-- [ ] Migrations as a k8s Job, never on app boot
+- [x] `kind` cluster (1 control-plane + 2 workers); deployments/services/HPAs/PDBs/
+      configmaps/secrets/ingress **actually applied**
+- [x] Redirect HPA on RPS (custom metric), ingest HPA on consumer lag — both served by
+      prometheus-adapter from the Phase 7b metrics; [ADR 0013](docs/adr/0013-prometheus-adapter-over-keda.md)
+- [x] `preStop` + `terminationGracePeriodSeconds` long enough to drain the buffer, proved
+      by a rolling restart under load
+- [x] Migrations as a k8s Job, never on app boot
+- [x] **Deferred item come due:** the three pipeline images slimmed to two-stage builds
+- [x] `docs/kubernetes.md`, `pnpm k8s:up` / `k8s:down` / `k8s:scale-test` / `k8s:drain-test`
+- [ ] Read replica routing via explicit helper — **still not done**, carried again
+
+**Verified:**
+
+| Check                | Result                                                                                          |
+| -------------------- | ----------------------------------------------------------------------------------------------- |
+| Cluster              | 3 nodes, k8s v1.36.1; 11 pods running in `shortly`                                              |
+| Migration Job        | `Completed`; 7 migrations applied to an empty database, app pods never migrate                  |
+| Ingress              | three hosts routed: dashboard 200, API create 201, redirect 302 to the right destination        |
+| Image slimming       | redirect 1.05 GB → **313 MB**, ingest → 291 MB, aggregator → 290 MB; `kind load` 97 s → 16–19 s |
+| Custom metrics API   | `v1beta1.custom.metrics.k8s.io` and `v1beta1.external.metrics.k8s.io` both `True`               |
+| Redirect HPA         | scaled **2 → 3** on `shortly_redirect_rps above target`, then back to 2 after the window        |
+| Ingest HPA           | scaled **1 → 2** on consumer lag from the load test's own click events                          |
+| Scale test           | 477,704 requests, **0 failed**, 100% 302, 1,592 rps sustained                                   |
+| Drain test           | 45,001 requests across a `rollout restart`, **0 dropped**, rollout completed in 13 s            |
+| Pipeline through k8s | **1,123,441** click events written, zero loss                                                   |
+
+### Phase 7d — remaining
+
 - [ ] 1→N pod scaling curve **+ bottleneck analysis**
 - [ ] `docs/RUNBOOK.md`: deploy, rollback and scaling sections (alert responses are done)
 - [ ] `docs/threat-model.md`
@@ -759,6 +784,61 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
   the dashboard as a stat panel — but it does mean the measured runs did not exercise the
   pre-check path.
 
+**Phase 7c deviations and caveats:**
+
+- **Four things applied cleanly, reported no error, and did not work.** The ingress
+  controller scheduled onto a node with no published port, so `kubectl get ingress` showed
+  an address and every request was refused — v1.13.1 dropped the `ingress-ready`
+  nodeSelector older versions had. `runAsNonRoot` failed against the node image's _named_
+  `USER node`, because the kubelet cannot resolve a name inside an image, surfacing as
+  `CreateContainerConfigError`. Kustomize's blanket `namespace:` silently relocated the one
+  RoleBinding that must live in `kube-system`, and the adapter crash-looped on an RBAC error
+  naming a file it was not in. And the cluster Prometheus was given recording rules that
+  nothing read, because prometheus-adapter builds its own queries. Each is written up in
+  `docs/kubernetes.md` §5.
+- **The per-IP rate limiter throttled the load generator for the third time in this
+  project.** The scale test's first run was refused 53% of the time and the HPA correctly
+  declined to scale for traffic the service was rejecting. Phase 3's cold-start benchmark and
+  Phase 7b's histogram benchmark were the other two. The cluster ConfigMap now carries the
+  number and a long comment.
+- **The drain test's click-event check measured the bot filter, not the drain.** It reported
+  "clicks visible in analytics: 0" after a run that served 45,001 redirects and lost nothing:
+  k6 sends no `Accept-Language`, the Phase 4 classifier flags that as `no_accept_language`,
+  and every analytics endpoint defaults to `include_bots=false`. Identical to what the
+  Playwright suite hit in Phase 6. The script now sends browser headers and counts durable
+  rows rather than rollup output.
+- **The sampling loop in `k8s-scale-test.ps1` was broken twice before it recorded anything.**
+  `$ErrorActionPreference = 'Stop'` turned kubectl's routine stderr into a terminating error
+  that killed the loop on its first iteration, so the first run reported a single sample
+  taken after the test had finished; then a `{range}{end}` jsonpath emitting `{"\n"}` did not
+  survive PowerShell argument parsing and the ready-pod column read 0 while three pods were
+  serving. The script now refuses to report a run with fewer than five samples.
+- **A PowerShell script with an em dash inside a double-quoted string will not parse.**
+  `powershell -File` reads the file as ANSI, where the UTF-8 em dash decodes to a byte
+  CP1252 renders as a smart quote, which opens a string. All four `tools/k8s-*.ps1` scripts
+  are ASCII-only and BOM-stamped, and the check is part of the pre-commit gate rather than
+  a thing to remember.
+- **Image slimming was pulled forward from "someday" because the cluster made it cost real
+  time.** The redirect Dockerfile had said since Phase 0 that Phase 7 would slim it "when
+  the k8s manifests need it"; at 1.05 GB a `kind load` took 97 s per image per node pair.
+  Two-stage builds with `pnpm deploy --prod` took the three pipeline images to ~300 MB and
+  the load to 16–19 s. **The api and web images are still single-stage** — api because
+  Prisma's generated client does not survive `pnpm deploy` without extra work, web because
+  Next's standalone output was only just fixed in 7b and is not worth disturbing yet.
+- **Slimming exposed a real packaging bug.** `zod` was a devDependency of `@shortly/redirect`
+  and is imported at runtime by `config.ts`; it only ever worked because the fat image
+  installed dev dependencies. The slim image crashed on `Cannot find module 'zod'`. An audit
+  of runtime imports against declared dependencies across all four services found no others.
+- **Read-replica routing is still not built.** Listed in Phase 7, deferred in 7a as "closer
+  to 7c's infrastructure work", and deferred again here: it needs a streaming replica plus a
+  two-pool routing helper in the application, which is application work wearing an
+  infrastructure hat. It is the one 7c checklist item not done.
+- **The cluster's Postgres is empty of the 50M-row dataset**, so no number measured here is
+  comparable with a Phase 5 or 7a figure. Stated at the top of `docs/kubernetes.md` too.
+- **No TLS, no network policies, and `insecureSkipTLSVerify: true` on both metrics
+  APIServices.** Deliberate omissions on a laptop, listed in `docs/kubernetes.md` §6 rather
+  than left for someone to discover.
+
 ### §19 load-test checklist
 
 - [ ] `redirect-hot.js`, `redirect-cold.js`, `redirect-scan.js`, `create-links.js`, `mixed.js` (95/4/1)
@@ -795,6 +875,7 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
 | 0010 | sha256 for API keys, not argon2                     | 6              |
 | 0011 | Id allocation moves to a Postgres sequence          | 6              |
 | 0012 | Trace context captured at emit, not at produce      | 7b             |
+| 0013 | prometheus-adapter for HPA metrics, not KEDA        | 7c             |
 
 ## Risk register
 

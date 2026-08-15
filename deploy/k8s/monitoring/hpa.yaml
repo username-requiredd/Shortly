@@ -1,0 +1,106 @@
+# The two autoscalers. Both scale on metrics Phase 7b built; neither scales on CPU, and
+# that is the point of having built them.
+#
+# CPU would be the lazy signal here and it would be wrong in a specific way: the redirect
+# path spends most of a request waiting on I/O, so a pod serving its ceiling in requests is
+# not a pod at its CPU limit. Scaling on CPU would add replicas late, after latency had
+# already degraded — which is exactly the "we scaled when the graph went red" pattern that
+# looks like autoscaling and behaves like manual intervention.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: redirect
+  namespace: shortly
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: redirect
+  minReplicas: 2
+  # Six, not four. Two workers with a preferred anti-affinity means replicas 5 and 6 double
+  # up on a node, which is the point at which the scaling curve is expected to bend — and
+  # §16's deliverable is the curve *plus the bottleneck analysis*, so the ceiling has to be
+  # above where the interesting thing happens.
+  maxReplicas: 6
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: shortly_redirect_rps
+        target:
+          type: AverageValue
+          # 800 rps per pod. The measured single-pod ceiling on this hardware is ~2,900 rps
+          # uncached and higher on the L1 path, so this is deliberately well under it:
+          # an autoscaler whose target is the saturation point only ever reacts to
+          # saturation. Scaling out at roughly a quarter of capacity leaves room for the
+          # ~30 s it takes a new pod to become ready.
+          averageValue: '800'
+  behavior:
+    scaleUp:
+      # Zero, not the 300 s default. The default exists to damp flapping, and it makes an
+      # autoscaler that responds to a traffic spike five minutes after it started.
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+      selectPolicy: Max
+    scaleDown:
+      # Five minutes of stability before shrinking, and one pod at a time. Asymmetric on
+      # purpose: scaling up late costs latency, scaling down early costs latency *and* then
+      # costs a scale-up. The cheap mistake is to be slightly over-provisioned.
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ingest
+  namespace: shortly
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ingest
+  minReplicas: 1
+  # Two, not twelve. There are twelve partitions, so twelve is the structural ceiling — but
+  # Phase 4 measured this consumer at 4,555/s with one replica, 6,265/s with two and
+  # *5,689/s with four*. The curve turns over, so a maximum above two would let the
+  # autoscaler make throughput worse in response to lag. The ceiling encodes a measurement,
+  # not the partition count.
+  maxReplicas: 2
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: shortly_consumer_lag
+          selector:
+            matchLabels:
+              group: shortly-ingest
+        target:
+          # AverageValue: the HPA divides the total lag by the current replica count before
+          # comparing. So this reads "scale out when there is more than 5,000 messages of
+          # backlog per consumer", which is the question worth asking — a fixed total would
+          # mean the target got harder to meet as replicas were added.
+          type: AverageValue
+          averageValue: '5000'
+  behavior:
+    scaleUp:
+      # A minute of stability first. Unlike the redirect path, a lag spike is often a batch
+      # of traffic that the existing consumer will clear on its own, and every scale event
+      # triggers a consumer-group rebalance during which the whole group stops consuming —
+      # so a twitchy autoscaler here makes lag worse before it makes it better.
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 600
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120

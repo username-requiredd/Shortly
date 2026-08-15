@@ -1,0 +1,62 @@
+# Prometheus for the cluster.
+#
+# Scope, stated plainly: this instance exists to feed the autoscaler. Phase 7b's full
+# observability stack â€” the eight alert rules, Alertmanager routing, the two Grafana
+# dashboards, Jaeger â€” runs against the compose stack and was verified there. Standing a
+# second copy of all of it up in-cluster would prove nothing new and would cost this VM
+# memory the pods need.
+#
+# It carries no rules at all, which is deliberate and was a correction. The first version
+# of this file defined recording rules for the two HPA inputs â€” and nothing read them,
+# because prometheus-adapter builds its own queries from `metricsQuery` templates against
+# the raw series. Config that looks load-bearing and is not is worse than config that is
+# absent, so it went.
+#
+# The scrape config genuinely differs from deploy/prometheus/prometheus.yml: compose used
+# DNS service discovery against container names, and here it is Kubernetes pod discovery
+# driven by the `prometheus.io/scrape` annotations already on the Deployments.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: shortly
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+      external_labels:
+        stack: shortly-kind
+
+
+    scrape_configs:
+      # One job, driven by pod annotations, rather than one job per service. Every workload
+      # that wants scraping says so on its own pod template, so adding a service does not
+      # mean editing this file â€” which is the difference between a scrape config that stays
+      # true and one that silently stops covering things.
+      - job_name: shortly-pods
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [shortly]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          # Address the pod on the port it declared, not on whatever the first container
+          # port happens to be.
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          # `app` is what the HPA metric queries group by, so it has to survive relabelling.
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            action: replace
+            target_label: app
+          - source_labels: [__meta_kubernetes_pod_name]
+            action: replace
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            action: replace
+            target_label: namespace

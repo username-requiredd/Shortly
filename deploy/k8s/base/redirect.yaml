@@ -1,0 +1,146 @@
+# The hot path. This is the only Deployment in the repo whose replica count is expected to
+# move on its own, and most of what is unusual in here is about making that safe.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redirect
+  namespace: shortly
+  labels: { app.kubernetes.io/name: redirect }
+spec:
+  selector: { app.kubernetes.io/name: redirect }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redirect
+  namespace: shortly
+  labels: { app.kubernetes.io/name: redirect }
+spec:
+  # No `replicas` field, deliberately. The HPA owns this number, and setting it here means
+  # every `kubectl apply` resets the deployment to the manifest's value and undoes whatever
+  # the autoscaler had decided â€” a fight that shows up as pods cycling on every deploy.
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: { app.kubernetes.io/name: redirect }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: redirect }
+      annotations:
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '8080'
+    spec:
+      # Long enough for the whole shutdown sequence: stop accepting, drain the ring buffer
+      # into Kafka, wait for the acks, disconnect. Phase 4 made "zero loss on clean
+      # shutdown" true in the process; this is the number that lets Kubernetes honour it.
+      # Too short and the kubelet SIGKILLs mid-drain and the guarantee is quietly false.
+      terminationGracePeriodSeconds: 45
+      affinity:
+        podAntiAffinity:
+          # Preferred, not required: with two workers a `required` rule would cap the HPA
+          # at two replicas and the scaling curve would flatten for a reason that has
+          # nothing to do with the service.
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: { app.kubernetes.io/name: redirect }
+      securityContext:
+        # Numeric, not the image's `USER node`. The kubelet cannot verify that a *named*
+        # user is non-root — it has no way to resolve the name inside the image — so
+        # `runAsNonRoot: true` alone fails the container with CreateContainerConfigError.
+        # 1000 is the node image's `node` user.
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: redirect
+          image: shortly-redirect:latest
+          imagePullPolicy: IfNotPresent
+          lifecycle:
+            preStop:
+              exec:
+                # The gap this closes: SIGTERM and endpoint removal are concurrent, not
+                # ordered. The process closes its listener the instant it is signalled,
+                # while kube-proxy and the ingress controller are still routing to it from
+                # a stale Endpoints list â€” so a rolling update drops the requests already
+                # in flight toward a pod that is otherwise shutting down perfectly.
+                #
+                # Sleeping first inverts the order: keep serving for five seconds while the
+                # removal propagates, and only then let SIGTERM through.
+                command: ['sleep', '5']
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - configMapRef: { name: shortly-config }
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: DATABASE_URL } }
+            - name: PASSWORD_COOKIE_SECRET
+              valueFrom: { secretKeyRef: { name: shortly-secrets, key: PASSWORD_COOKIE_SECRET } }
+            - name: REDIRECT_PORT
+              value: '8080'
+            - name: OTEL_SERVICE_NAME
+              value: shortly-redirect
+            # Ten per pod. Â§17.7 swept this: throughput peaks around 25 concurrent queries
+            # against this Postgres and p99 is 16.5Ã— worse at 100, so the ceiling that
+            # matters is pods Ã— pool, not pool. At the HPA's maximum of six replicas this
+            # is 60 â€” already past the measured peak, which is the argument for PgBouncer
+            # returning when the ceiling goes up. Noted in config.yaml.
+            - name: REDIRECT_DB_POOL_SIZE
+              value: '10'
+          readinessProbe:
+            # Checks dependencies, unlike liveness. A pod that cannot reach Postgres should
+            # leave the load balancer rotation; it should not be restarted, because
+            # restarting it will not fix Postgres.
+            httpGet: { path: /health/ready, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            # Never touches a dependency. A liveness probe that checks Postgres restarts
+            # every healthy pod in the fleet the moment the database has a bad minute.
+            httpGet: { path: /health/live, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            failureThreshold: 4
+          startupProbe:
+            # Lets the liveness probe stay impatient without punishing a cold start behind
+            # a cold Postgres.
+            httpGet: { path: /health/live, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            # The request is what the HPA's CPU arithmetic is a percentage *of*, so it is a
+            # scaling parameter, not just a scheduling hint. 150m against a measured
+            # single-pod ceiling of ~2,900 rps is deliberately modest: it lets two pods fit
+            # on a worker so the anti-affinity rule has something to prefer against.
+            requests: { cpu: 150m, memory: 128Mi }
+            limits: { memory: 384Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ['ALL'] }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: redirect
+  namespace: shortly
+spec:
+  # minAvailable, not maxUnavailable: the property worth defending is "the hot path keeps
+  # answering", and that is a floor, not a rate. Expressed as a percentage so it keeps
+  # meaning the same thing after the HPA has scaled out.
+  minAvailable: 50%
+  selector:
+    matchLabels: { app.kubernetes.io/name: redirect }
