@@ -53,6 +53,7 @@
     "k8s:down": "powershell -NoProfile -File tools/k8s-down.ps1",
     "k8s:scale-test": "powershell -NoProfile -File tools/k8s-scale-test.ps1",
     "k8s:curve": "powershell -NoProfile -File tools/k8s-scaling-curve.ps1",
+    "docs:screenshots": "pnpm --filter @shortly/e2e exec node capture-screenshots.mjs",
     "k8s:drain-test": "powershell -NoProfile -File tools/k8s-drain-test.ps1",
     "e2e": "pnpm --filter @shortly/e2e test:e2e"
   },

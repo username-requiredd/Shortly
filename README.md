@@ -246,6 +246,23 @@ Grafana on :3003 (two committed dashboards, "hot path" and "pipeline"), Promethe
 exposes `/metrics` unconditionally — and tracing stays off until
 `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
+![The hot-path dashboard serving live traffic](docs/images/grafana-hot-path.png)
+
+![The pipeline dashboard, redirect through to rollup](docs/images/grafana-pipeline.png)
+
+**These three images are generated, not taken.** `pnpm docs:screenshots` drives its own
+traffic, then queries every panel expression in the committed dashboard JSON and refuses to
+write a file unless the panels it is about to photograph have data — the same reflex as the
+rest of the repo, because a screenshot of empty panels fails silently and a stale one fails
+invisibly. Its first run caught the per-IP limiter throttling its own load generator, and a
+later one caught Prometheus having missed every scrape across a run the service had served
+in full.
+
+The rate here (~75 rps) is what keeps the capture under the shipped
+`REDIRECT_RATE_LIMIT` — it is a picture of the dashboards, **not** a benchmark. Every
+performance number in this README comes from [BENCHMARKS.md](docs/BENCHMARKS.md), measured
+under the [§5 protocol](PLAN.md) with k6 on the compose network.
+
 Two things here are worth more than the dashboards.
 
 **The latency histogram is labelled with the cache layer that answered.** A p99 of 40 ms is
@@ -264,6 +281,8 @@ shortly-redirect    GET /:code        root                1,386 µs
 shortly-ingest      click.ingest      parent = GET /:code    48,072 µs
 shortly-aggregator  click.aggregate   parent = GET /:code        14 µs
 ```
+
+![One click as a single trace across redirect, ingest and aggregator](docs/images/jaeger-trace.png)
 
 The aggregator's parent is the redirect, not ingest: a trace should show what caused what,
 not how many hops the pipeline happens to have.
@@ -457,6 +476,7 @@ credentials, and links back to the shortener itself are all refused.
 | `pnpm bench:analytics`                                      | Analytics endpoint latency, and rollups vs raw              |
 | `pnpm bench:late-events`                                    | Out-of-order aggregation correctness                        |
 | `pnpm bench:hard-kill`                                      | `SIGKILL` mid-batch, assert no loss and no duplication      |
+| `pnpm docs:screenshots`                                     | Regenerate the dashboard and trace images above             |
 | `pnpm lint` / `pnpm typecheck` / `pnpm build` / `pnpm test` | What CI runs                                                |
 | `pnpm format`                                               | Write Prettier formatting                                   |
 
