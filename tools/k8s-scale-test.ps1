@@ -1,4 +1,4 @@
-﻿# Runs the in-cluster scale test and reports what the HPA did.
+# Runs the in-cluster scale test and reports what the HPA did.
 #
 #   pnpm k8s:scale-test
 #

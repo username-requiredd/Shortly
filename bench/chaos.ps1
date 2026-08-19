@@ -112,6 +112,14 @@ try {
   docker compose up -d | Out-Null
   Start-Sleep -Seconds 8
 
+  # Both scenarios below are redirect scenarios holding a 15 ms p99, so they get the same
+  # isolation the section 19 suite gets, and for the same reason (D14): measured next to the
+  # ingest consumer and the aggregator, that threshold fails on this hardware for reasons
+  # that have nothing to do with the failure being injected. Stopping the ingest consumer
+  # before killing the broker also keeps the Kafka scenario honest -- otherwise it measures
+  # a consumer crash-looping against a dead broker as well as the producer's behaviour.
+  docker compose stop api web ingest aggregator | Out-Null
+
   if ($Only -in @('all', 'redis')) {
     if (-not (Invoke-ChaosScenario -Name 'Redis down' -Script 'chaos-redis.js' -Service 'redis')) {
       $failures += 'redis'
@@ -129,7 +137,13 @@ try {
 }
 finally {
   # Never leave the stack missing a component because a run was interrupted.
-  docker compose start redis redpanda 2>&1 | Out-Null
+  #
+  # No `2>&1` here, and that is not a style preference. Under $ErrorActionPreference =
+  # 'Stop', redirecting a native command's stderr in Windows PowerShell 5.1 wraps compose's
+  # routine "Container shortly-redis Starting" in an ErrorRecord and throws -- in a finally
+  # block, which meant this script could never reach its own verdict. Fourth appearance of
+  # this trap in the project, after 7c's scale test twice and the section 19 suite runner.
+  docker compose start redis redpanda api web ingest aggregator | Out-Null
   Pop-Location
 }
 

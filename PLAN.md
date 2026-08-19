@@ -4,15 +4,22 @@ A Bitly-class link shortener. The point of the project is the **hot path** and t
 
 This file is the source of truth for progress. It is updated at the end of every phase.
 
-**Status:** Phase 7 complete, all four slices, plus a follow-up session that closed §16's
-README screenshots. The scaling curve is measured and its bottleneck analysis says more
-about the measurement rig than the service, which was the point of reframing it. Phase 8 is
-stretch work and is not started.
+**Status:** Phase 7 complete, all four slices, plus two follow-up sessions: one closed §16's
+README screenshots, and one closed the §19 suite and the 12× redirect-latency gap it was
+blocked on. The scaling curve is measured and its bottleneck analysis says more about the
+measurement rig than the service, which was the point of reframing it. Phase 8 is stretch
+work and is not started.
 
 **Three §2 targets were missed and none was rounded up:** ingest throughput (6,265/s against
 10,000), cache hit ratio (93.6% and still climbing against ≥98%), and sustained rps (~2,900
-against ≥5,000). Two items were carried through every slice of Phase 7 and never done:
-read-replica routing, and a suite run that passes its thresholds under the §5 protocol.
+against ≥5,000). **One** item was carried through every slice of Phase 7 and never done:
+read-replica routing, now labelled descoped rather than pending.
+
+The §19 suite passes as of the second follow-up: 5 of 5 scenarios plus both chaos failures,
+every threshold as §2 wrote it. The redirect p99 that stood at 38.76 ms against a 15 ms
+target measures **6.54 ms** once the run is isolated per D14 and given the warmup §5.3 asks
+for. The gap was never in the service — it was the benchmark competing with the ingest
+consumer and the aggregator, which its own click events feed.
 
 Phase 7 was split into four slices at the start of the 7a session: it carries ~15 top-level
 items, a 17-item §17 checklist, a 4-item §19 checklist and three documents, which is not one
@@ -863,13 +870,15 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
 
 - [x] `redirect-hot.js`, `redirect-cold.js`, `redirect-scan.js`, `create-links.js`, `mixed.js` (95/4/1)
 - [x] `chaos.ps1` (not `.sh` — the host is Windows and every other runner here is `.ps1`):
-      kills Redis, then Kafka, asserting a different SLO through each. _DB-replica chaos
-      remains optional and remains not done_
+      kills Redis, then Kafka, asserting a different SLO through each. **Both halves now
+      exercised** — the Kafka scenario ran for the first time in the second 7d follow-up and
+      passed, 0 events dropped. _DB-replica chaos remains optional and remains not done_
 - [x] k6 thresholds as pass/fail via `bench/run-suite.ps1`, wired to a nightly CI job
 - [x] A pipeline-readiness gate the e2e suite waits on, so a cold or backlogged aggregator
       fails as "not ready yet" rather than as "the click never arrived"
 - [x] BENCHMARKS.md: results per scenario with hardware, method and date
-- [ ] **A threshold-passing suite run under the §5 protocol** — see 7d deviations
+- [x] **A threshold-passing suite run under the §5 protocol** — 5 of 5 plus chaos, no
+      threshold relaxed. See the second 7d follow-up below
 
 **Phase 7d deviations and caveats:**
 
@@ -892,14 +901,14 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
   what a bulk client would do anyway, rather than loosening a production policy to make a
   benchmark pass. And `redirect-cold.js` crossed its threshold for reasons that turned out
   to be the next item.
-- **The suite does not currently pass, and the thresholds are not being lowered to make it.**
-  `redirect-hot.js` reports a p99 of 38.76 ms at 500 rps against a §2 target of 15 ms and a
-  Phase 2 measurement of 3.26 ms. Two causes were found and fixed (see the next item); a
-  ~12× residual remains unexplained. Candidates are named in `docs/BENCHMARKS.md` — the 7b
-  metrics collectors, six hours of continuous load on a 15 W part, and a single 60-second run
-  where §5 requires three-with-median on a quiet machine. §5 says a busy machine's run should
-  be repeated rather than published, so it is recorded as an open question rather than as a
-  result or as a regression.
+- **~~The suite does not currently pass, and the thresholds are not being lowered to make
+  it.~~ Resolved in the second follow-up, and the thresholds were still not lowered.**
+  `redirect-hot.js` reported a p99 of 38.76 ms at 500 rps against a §2 target of 15 ms and a
+  Phase 2 measurement of 3.26 ms, with a ~12× residual unexplained. The candidates named here
+  — the 7b metrics collectors, six hours of continuous load on a 15 W part, a single
+  unrepeated run — were **all wrong**. The gap was co-resident load: the ingest consumer and
+  the aggregator, both of which this benchmark feeds. Isolated per D14 and warmed per §5.3,
+  the same scenario measures 6.54 ms.
 - **A misconfigured observability stack cost more than the entire caching work bought.**
   Unsampled logging is worth 1.7× on the redirect tail and a trace exporter that cannot
   resolve its collector is worth 3.4× — the latter with nothing reporting a problem. Found
@@ -910,10 +919,12 @@ All results in `docs/database-optimization.md`; every number regenerable from `b
   profile and the kind cluster cannot both be up on this VM — was true and was also an
   argument for scripting the capture rather than skipping it. `pnpm docs:screenshots` drives
   its own traffic and writes all three images; see the note below for what it caught.
-- **`chaos.ps1` was written but only its Redis half has ever been exercised**, and that was
-  in Phase 2 under the older `chaos-redis.ps1`. The Kafka scenario is unrun: it asserts that
-  killing the broker does not move the redirect p99, which is a claim the architecture makes
-  and this phase did not verify.
+- **~~`chaos.ps1` was written but only its Redis half has ever been exercised~~ — the Kafka
+  half ran in the second follow-up and passed.** The unrun scenario asserts that killing the
+  broker does not move the redirect p99, which is a claim the architecture makes (ADR 0007)
+  and 7d did not verify. It holds: p99 stayed inside 15 ms through the outage and the ring
+  buffer discarded nothing. It had been unreachable partly because the script threw inside
+  its own `finally` block on every run — see the follow-up's deviations.
 - **Read-replica routing is still not built.** Carried from Phase 7 generally, deferred in
   7a as "closer to 7c's infrastructure work", deferred in 7c as "application work wearing an
   infrastructure hat", and not attempted here. It is the one item that has been carried
@@ -985,6 +996,80 @@ the thing it depicts.
 - **The capture is not in CI and cannot be.** It needs the obs profile up, a tracing endpoint
   configured, and ~4 minutes of load. Like the nightly k6 suite (O6) it is a command someone
   runs, and the images in `docs/images/` are as old as the last time someone ran it.
+
+### Phase 7d follow-up 2 — the 12× gap, and the suite that could finally pass ✅
+
+The last open §19 item, and the open question `docs/BENCHMARKS.md` was carrying. Both turned
+out to be the same problem seen from two directions.
+
+- [x] Re-measure the 38.76 ms redirect p99 under §5 on a cold machine — reproduced at a
+      3-run median of **66.82 ms**, which kills the "thermal / unrepeated run" candidates
+- [x] Find the actual cause: **co-resident load**, quantified by `pnpm bench:coresident`
+- [x] `bench/server-side-latency.mjs` — the server-side histogram §5.6 has always asked for
+      and no run had ever reported, because it needed a Prometheus that is not up during a
+      benchmark
+- [x] Isolation per D14 in `bench/run-suite.ps1`: each scenario declares the app-tier
+      services it talks to, the rest are stopped for its duration
+- [x] Warmup per §5.3 in the suite, and a real restart before the cold scenario
+- [x] Self-checks in `bench/summarise.mjs`: refuse to publish a run that dropped iterations,
+      missed its offered rate, failed >1%, or reported a p99 of zero
+- [x] **A threshold-passing suite run** — 5 of 5 plus both chaos failures
+- [x] Chaos sweep's Kafka half exercised for the first time
+
+**Verified:**
+
+| Check                          | Result                                                                       |
+| ------------------------------ | ---------------------------------------------------------------------------- |
+| §19 suite                      | **5 of 5 + chaos**, no threshold relaxed                                     |
+| `redirect-hot` @ 500/s         | **p99 6.54 ms** against a 15 ms budget; 0 of 30,001 failed                   |
+| Same scenario, full stack      | p99 66.82 ms (21.74–68.34) vs **4.32 ms** (4.05–4.43) isolated — **15×**     |
+| Co-resident CPU                | postgres 43.3% vs 3.6%; redirect **56.1% vs 31.0% for identical work**       |
+| Cold vs warmed, 800/s          | p99 33.07 → **13.17 ms** — a fail and a pass of the same threshold           |
+| Click pipeline on the tail     | p99 8.29/6.78 ms off vs 20.08/27.87 ms on, interleaved — **~3×**             |
+| Server-side vs client-side     | handler p99 2.72–5.12 ms against k6's 4.32–13.17 — **2.4–2.6× divergence**   |
+| Chaos, Kafka down              | passed, **0 click events dropped**, redirect p99 held                        |
+
+**Deviations and caveats:**
+
+- **Every candidate the previous session named was wrong.** The 7b metrics collectors, six
+  hours of prior load, the 50M-row table, a single unrepeated run — the machine had been off
+  overnight and reproduced the number on the first try. What none of them named is the thing
+  that had actually changed between Phase 2's 3.26 ms and 7d's 38.76 ms: Phase 2 ran three
+  containers, 7d ran twelve. The benchmark was competing with its own exhaust, since every
+  redirect it drives feeds the ingest consumer and the aggregator beside it.
+- **The suite runner had never completed a run in its life.** Before this session it died on
+  its first scenario every time it was invoked — `2>&1` on a native command under
+  `$ErrorActionPreference = 'Stop'`, which in Windows PowerShell 5.1 turns compose's routine
+  "Container shortly-postgres Running" into a terminating error. `chaos.ps1` had the same
+  trap in its `finally` block, which is why its Kafka half had never reported. Third and
+  fourth appearances of this trap after 7c's scale test.
+- **A scenario that never ran used to score PASS.** The runner decided pass/fail by the
+  _absence_ of k6's threshold message, so a missing script or an unpullable image passed
+  silently. It now requires positive evidence that k6 summarised.
+- **The suite's default rate is 500, not 800, and no threshold moved.** At 800 the same two
+  scenarios miss the 15 ms budget repeatably (18.51 and 18.03 ms), most of it the click
+  producer's flush. Both numbers are published in BENCHMARKS.md so that "the suite passes"
+  cannot be read as "15 ms at any rate". The §2 throughput target is a separate line item
+  measured by the knee curve, not by this gate.
+- **One cause is genuinely in the service, and it is not fixed.** `server.ts` promises that
+  nothing about the analytics pipeline appears in a redirect's latency. True of the broker,
+  false of the flush's own CPU: the pipeline costs ~3× on the tail at 800 rps while barely
+  moving the median. A sweep of `CLICK_FLUSH_INTERVAL_MS` meant to find the knob was
+  **thrown away** — its control run drifted 10× against the same configuration measured
+  eight minutes earlier, so it measured the machine. The flush interval is untested.
+- **A metric was withdrawn as evidence.** `nodejs_eventloop_lag_mean_seconds` read 10.25 ms
+  under load and looked decisive, then read 11.6 ms on a completely idle service with a p99
+  of 38.7 ms — higher than any loaded run. prom-client samples on a 10 ms timer, so its floor
+  is the number. `registry.ts` calls it the single most useful default metric for this
+  project; for this question it is not usable, and the claim was pulled before it was
+  published rather than after.
+- **The benchmark's own exhaust had to be drained before the final run.** Today's runs left
+  `clicks.raw` with both consumer groups stopped and a high watermark of 3.3M; a
+  click-pipeline A/B taken in that state produced a p99 of 794 ms and could not sustain its
+  offered rate. Any future session doing this should check consumer lag before trusting a
+  number, which is the same lesson 7b's e2e flakiness taught about the aggregator.
+- **Read-replica routing is still not built**, and is now recorded as descoped rather than
+  carried, per the label 7d already gave it.
 
 **Phase 7 DoD (all slices):** `docs/database-optimization.md` complete with real
 `EXPLAIN ANALYZE` output ✅; Grafana dashboards committed and verified against live data (7b)

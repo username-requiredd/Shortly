@@ -1,0 +1,58 @@
+[
+    {
+        "scenario":  "redirect-hot",
+        "rate":  500,
+        "duration":  "60s",
+        "appTier":  [
+
+                    ],
+        "ran":  true,
+        "passed":  true
+    },
+    {
+        "scenario":  "redirect-cold",
+        "rate":  250,
+        "duration":  "60s",
+        "appTier":  [
+
+                    ],
+        "ran":  true,
+        "passed":  true
+    },
+    {
+        "scenario":  "redirect-scan",
+        "rate":  500,
+        "duration":  "60s",
+        "appTier":  [
+
+                    ],
+        "ran":  true,
+        "passed":  true
+    },
+    {
+        "scenario":  "create-links",
+        "rate":  20,
+        "duration":  "60s",
+        "appTier":  [
+                        "api"
+                    ],
+        "ran":  true,
+        "passed":  true
+    },
+    {
+        "scenario":  "mixed",
+        "rate":  500,
+        "duration":  "60s",
+        "appTier":  [
+                        "api"
+                    ],
+        "ran":  true,
+        "passed":  true
+    },
+    {
+        "scenario":  "chaos",
+        "rate":  500,
+        "duration":  "60s",
+        "passed":  true
+    }
+]

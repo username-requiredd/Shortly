@@ -384,6 +384,27 @@ collector costs **3.4×**. The second is the dangerous one: nothing reports it. 
 starts, logs `tracing enabled`, serves correct responses, and every span batch quietly fails
 and retries on the same event loop.
 
+### And what the benchmark's own neighbours cost
+
+Even with all of that fixed, the last row above sat 12× above the Phase 2 measurement of the
+same path. It was not the service. `docker compose up` starts twelve containers on a
+ten-vCPU laptop, and two of them — the ingest consumer and the aggregator — are downstream of
+the benchmark: every redirect emits a click event, so a redirect load test manufactures work
+for the processes it is competing with. Same commit, same 500 rps, same protocol:
+
+| Stack                                        |                   p99 |
+| -------------------------------------------- | --------------------: |
+| Full stack (twelve containers)               | **66.82 ms** (21.74–68.34) |
+| `api`, `web`, `ingest`, `aggregator` stopped | **4.32 ms** (4.05–4.43) |
+
+Postgres burns 43% of a core during the first and 3.6% during the second, writing the
+benchmark's own click events; the redirect itself needs **1.8× the CPU for identical work**.
+`pnpm bench:coresident` reproduces both halves and samples the per-container CPU. The
+scenario suite now isolates each scenario to the services it actually talks to, which is what
+[D14](PLAN.md) asked for all along. Full account, including the one cause that _is_ in the
+service — the click producer's flush costs ~3× on the tail at 800 rps — in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ## Quickstart
 
 Requires **Node 22**, **pnpm 9**, and **Docker**.

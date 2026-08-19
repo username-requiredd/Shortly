@@ -1,4 +1,4 @@
-﻿# Deletes the kind cluster.
+# Deletes the kind cluster.
 #
 #   pnpm k8s:down
 #
