@@ -970,6 +970,100 @@ is what carries the argument instead.
 
 ---
 
+## The click producer's flush, and what it was doing to the tail
+
+Follow-up to §3 above, which established that the click pipeline costs ~3× on the redirect
+p99 at 800 rps while barely moving the median, and left the cause unattributed.
+
+`server.ts` promises that "no await, so a slow or unreachable broker cannot appear in this
+request's latency". The promise holds for the broker and not for the CPU: the flush timer
+runs on the same event loop as the request handler, so whatever `producer.send` does before
+it reaches a socket is time no redirect can be answered in.
+
+That is invisible in every metric the service exports. A request waiting for the loop is not
+slow — it has not started yet, and `shortly_redirect_duration_seconds` only begins once the
+handler runs. It is exactly the divergence the §5.6 comparison keeps showing.
+
+### Where the flush time goes
+
+`pnpm bench:click-flush`, run **inside the container** on the compose network per D12. A 1 ms
+probe timer runs throughout and records how late each tick fires, so the quantity measured is
+not how long a flush takes but **how long the loop is unavailable to anything else** — which
+is what a concurrent redirect actually waits for. Most of `producer.send` is waiting on a
+socket, and that costs a request nothing.
+
+| Batch | `map` + `JSON.stringify` | Total wall | Loop blocked p99 | Loop blocked max |
+| ----: | -----------------------: | ---------: | ---------------: | ---------------: |
+|    16 |                  0.03 ms |    4.44 ms |          2.28 ms |          8.52 ms |
+|    40 |                  0.06 ms |    6.21 ms |          3.14 ms |         13.41 ms |
+|   160 |                  0.14 ms |   10.05 ms |      **4.41 ms** |     **20.03 ms** |
+|   500 |                  0.32 ms |   17.17 ms |          6.95 ms |         14.69 ms |
+|  1600 |                  1.06 ms |   44.61 ms |         18.92 ms |         63.26 ms |
+
+**Our own serialisation is not the cost.** 0.14 ms of a 4.41 ms block at the batch size the
+service actually flushes; the rest is kafkajs building record batches.
+
+**And there is a fixed cost of ~2.3 ms per `send`**, which is why the obvious knob does not
+help: smaller batches block less per flush and flush more often, larger ones the reverse.
+20 ms / 50 events trades one 4.41 ms block five times a second for a 2.28 ms block fifty
+times a second — three times more total blocking. This is why the flush-interval sweep in §3
+looked flat before drift ruined it, and it is why it was not worth repeating.
+
+At 800 rps the shipped 200 ms interval flushes ~160 events five times a second: **~2.2% of
+wall clock during which no redirect can be served.** A p99 is the 1-in-100 request, so that
+is precisely where it lands.
+
+### The fix, and what it is worth
+
+Same measurement, same batch sizes, with the producer on a worker thread
+([ADR 0014](adr/0014-click-producer-on-a-worker-thread.md)). The ring buffer, the flush
+interval and the drop-oldest policy stay on the main thread; only the encode-and-send moves.
+
+| Batch | Loop blocked p99, inline | on a worker | Loop blocked max, inline | on a worker |
+| ----: | -----------------------: | ----------: | -----------------------: | ----------: |
+|    16 |                  2.28 ms |     0.71 ms |                  8.52 ms |     6.11 ms |
+|   160 |              **4.41 ms** | **0.82 ms** |             **20.03 ms** | **1.34 ms** |
+|  1600 |                 18.92 ms |     1.81 ms |                 63.26 ms |     3.65 ms |
+
+At the operating point the worst-case block falls **20.03 ms → 1.34 ms**. What remains is
+the structured clone of the batch, which is unavoidable and small.
+
+### The end-to-end confirmation is missing, and that is not a rounding error
+
+The table above measures the mechanism under control. The claim it supports — that the
+redirect tail improves by roughly what the blocking accounts for — is **not** confirmed
+end to end, after four attempts. What can be said:
+
+- A warm, isolated run in worker mode at 800 rps measured **p99 5.21 ms**, against inline's
+  18.51 / 18.03 / 20.08 / 27.87 ms measured earlier the same day under comparable conditions.
+  Consistent with the mechanism, but not interleaved, so drift is not excluded.
+- The **zero-loss-on-SIGTERM** guarantee survives the change, verified with a real signal:
+  400 buffered, `drained 400`, 400 rows, 0 lost. The containerised e2e passes 3/3.
+
+The four failed attempts, all interleaved inline/worker/worker/inline, all at 60 s per run:
+
+| Protocol                         | Results in sequence (p99)              | Why it is unreadable                                             |
+| -------------------------------- | -------------------------------------- | ---------------------------------------------------------------- |
+| No drain, 800 rps                | 17.74 → 228.11 → 932.26 → 1,260 ms    | Monotonic collapse: 48k events per run into a topic nothing consumes |
+| Drain between runs, 800 rps      | 473.01 / 462.03 / 627.98 / 444.50 ms  | The drain writes ~50,000 rows into a 24 GB table just before each run |
+| Drain between runs, 500 rps      | 115.26 / 203.37 / 149.60 / 105.24 ms  | Same artefact, smaller; still 20–40× a clean run                  |
+| Back-to-back, worker first       | worker 300.28, inline 376.25 ms       | Eight hours of continuous load; no configuration reproduced the morning's numbers |
+
+Each protocol fixed the previous one's confound and introduced another. Draining the broker
+substitutes Postgres write load for broker backlog; not draining lets the backlog grow. By
+the last attempt the machine could not reproduce **any** of the day's earlier figures in
+**any** configuration, which is §5's "a busy machine's run should be repeated rather than
+published" arriving several hours late.
+
+What this means for the change: the worker removes **blocking**, not **CPU**. The encoding
+still happens, on the same ten vCPUs. On a box with headroom that is a large win on the tail
+and the microbenchmark measures it directly; on a saturated box it is neutral at best, and
+the failed attempts above are all measurements of a saturated box. The honest next step is
+one interleaved A/B on a machine that is not simultaneously the load generator, the broker,
+the database and the service — which is the same conclusion §16's scaling curve reached.
+
+---
+
 ## §19 suite — the first passing run
 
 `pnpm bench:suite`, every threshold as written, no budget relaxed. This is the §19 checklist

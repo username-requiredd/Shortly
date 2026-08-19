@@ -32,9 +32,20 @@ try {
 
   $body = "$env:TEMP\drain-link.json"
   '{"longUrl":"https://example.com/shutdown-drain-test"}' | Out-File -FilePath $body -Encoding ascii -NoNewline
-  $created = curl.exe -s -X POST http://localhost:3000/api/v1/links -H 'content-type: application/json' --data-binary "@$body" | ConvertFrom-Json
+  # API_PORT, not a hardcoded 3000. This repo's own .env publishes the API on 3001 because
+  # something else owns 3000 on the dev box, and with the port wrong this script created no
+  # link, printed "link  ()", and went on to run `where link_id = ''` -- reporting a
+  # database error rather than "the API was not there". Phase 5 lost a benchmark to the
+  # identical mistake in the other direction, silently measuring an unrelated dev server.
+  $apiPort = if ($env:API_PORT) { $env:API_PORT } else { '3000' }
+  $created = curl.exe -s -X POST "http://localhost:$apiPort/api/v1/links" -H 'content-type: application/json' --data-binary "@$body" | ConvertFrom-Json
   $code = $created.shortCode
   $linkId = $created.id
+
+  if (-not $code -or -not $linkId) {
+    throw "the API at localhost:$apiPort did not return a link; set API_PORT or start the api service"
+  }
+
   Write-Host "  link $code ($linkId)"
 
   Write-Host 'restarting redirect so nothing flushes before the signal...' -ForegroundColor Cyan
@@ -84,6 +95,9 @@ try {
 }
 finally {
   Remove-Item env:CLICK_FLUSH_INTERVAL_MS, env:CLICK_BATCH_SIZE, env:REDIRECT_RATE_LIMIT -ErrorAction SilentlyContinue
-  docker compose up -d redirect 2>&1 | Out-Null
+  # No `2>&1`: under $ErrorActionPreference = 'Stop' it turns compose's routine
+  # "Container shortly-postgres Running" into a terminating error. Here that happened after
+  # the test had already printed PASS, so a passing run still exited 1.
+  docker compose up -d redirect | Out-Null
   Pop-Location
 }

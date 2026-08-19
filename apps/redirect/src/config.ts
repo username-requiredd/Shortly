@@ -86,6 +86,21 @@ const envSchema = z.object({
     .transform((value) => value !== 'false'),
 
   /**
+   * Which thread encodes and sends click batches.
+   *
+   * `worker` is the default and what the service is measured with: kafkajs's record-batch
+   * encoding runs on a worker thread, so it cannot hold the event loop that answers
+   * redirects. `inline` is the pre-Phase-7d behaviour, kept for two reasons — it is the
+   * "before" half of the measurement in docs/BENCHMARKS.md, runnable against this same
+   * image, and it is the fallback if the worker ever misbehaves in a way a redirect should
+   * not have to care about.
+   *
+   * The difference is not subtle: at a 160-event batch, inline holds the loop for 4.41 ms
+   * at p99 and up to 20 ms, against 0.82 ms on a worker.
+   */
+  CLICK_PRODUCER_MODE: z.enum(['worker', 'inline']).default('worker'),
+
+  /**
    * Write one redirect log line in every N.
    *
    * The default is not a compromise between "some logging" and "not too much": at the

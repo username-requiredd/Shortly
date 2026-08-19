@@ -88,6 +88,7 @@ try {
 }
 finally {
   Clear-Tracked
-  docker compose up -d --force-recreate redirect 2>&1 | Out-Null
+  # No `2>&1`: it makes compose's routine stderr a terminating error under 'Stop'.
+  docker compose up -d --force-recreate redirect | Out-Null
   Pop-Location
 }

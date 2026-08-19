@@ -64,6 +64,7 @@ try {
 }
 finally {
   # Never leave the stack without Redis because a test was interrupted.
-  docker compose start redis 2>&1 | Out-Null
+  # No `2>&1`: it makes compose's routine stderr a terminating error under 'Stop'.
+  docker compose start redis | Out-Null
   Pop-Location
 }

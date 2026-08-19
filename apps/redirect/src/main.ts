@@ -5,7 +5,15 @@
 import { tracing } from '@shortly/observability/bootstrap';
 import { verify as verifyArgon2 } from '@node-rs/argon2';
 import { LinkCache, LocalRateLimiter, createRedis, subscribeToInvalidations } from '@shortly/cache';
-import { ClickProducer, createRawClickEvent } from '@shortly/events';
+import {
+  ClickProducer,
+  DirectSink,
+  WorkerSink,
+  createRawClickEvent,
+  type ClickBatchSink,
+} from '@shortly/events';
+import { Kafka, logLevel } from 'kafkajs';
+import type { Producer } from 'kafkajs';
 import {
   CounterBridge,
   SampledLogger,
@@ -13,8 +21,6 @@ import {
   createRegistry,
   currentTraceHeaders,
 } from '@shortly/observability';
-import { Kafka, logLevel } from 'kafkajs';
-import type { Producer } from 'kafkajs';
 import { parseEnv, parseTrustProxy } from './config';
 import { LinkRepository, createPool } from './link-repository';
 import { buildServer } from './server';
@@ -84,20 +90,66 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  let kafkaProducer: Producer | null = null;
   let clicks: ClickProducer | null = null;
+  /** Only set in `inline` mode; the worker owns its own producer and disconnects it. */
+  let inlineProducer: Producer | null = null;
 
   if (env.CLICK_EVENTS_ENABLED) {
-    const kafka = new Kafka({
-      clientId: 'shortly-redirect',
-      brokers: env.KAFKA_BROKERS.split(',').map((broker) => broker.trim()),
-      logLevel: logLevel.ERROR,
-      retry: { retries: 5 },
-    });
+    // By default the Kafka producer lives on a worker thread, and this is the one place in
+    // the service where that choice is visible.
+    //
+    // It is not an optimisation looking for a problem. `server.ts` promises that nothing
+    // about the analytics pipeline appears in a redirect's latency, and that promise was
+    // measured and found to be half true: no *broker* problem can reach a request, because
+    // emit only touches a ring buffer, but kafkajs's own record-batch encoding was running
+    // on this event loop and holding it for 4.41 ms at p99 and up to 20 ms per flush. Five
+    // flushes a second at 800 rps is ~2.2% of wall clock during which no redirect can be
+    // answered, which is precisely where a p99 lands — the click pipeline was worth ~3x on
+    // the redirect tail. On a worker the same batch costs this thread 0.82 ms at p99.
+    // See docs/BENCHMARKS.md and bench/click-flush.mjs.
+    const brokers = env.KAFKA_BROKERS.split(',').map((broker) => broker.trim());
 
-    kafkaProducer = kafka.producer({ allowAutoTopicCreation: false });
+    let sink: ClickBatchSink;
+
+    if (env.CLICK_PRODUCER_MODE === 'inline') {
+      // The pre-Phase-7d path, kept so the before/after can be measured against one image.
+      const kafka = new Kafka({
+        clientId: 'shortly-redirect',
+        brokers,
+        logLevel: logLevel.ERROR,
+        retry: { retries: 5 },
+      });
+      inlineProducer = kafka.producer({ allowAutoTopicCreation: false });
+      sink = new DirectSink(inlineProducer);
+
+      try {
+        await inlineProducer.connect();
+        log(`kafka producer connected to ${env.KAFKA_BROKERS} (inline mode)`);
+      } catch (error) {
+        log(`kafka unavailable at startup, click events will buffer: ${describe(error)}`);
+      }
+    } else {
+      const worker = new WorkerSink({
+        brokers,
+        clientId: 'shortly-redirect',
+        retries: 5,
+        onError: log,
+      });
+      sink = worker;
+
+      // Starting the worker must not stop the process from serving redirects. If the broker
+      // is unreachable the buffer fills, the oldest events are discarded, and links keep
+      // working — which is the correct priority for this product.
+      try {
+        await worker.start();
+        log(`click producer worker started for ${env.KAFKA_BROKERS}`);
+      } catch (error) {
+        log(`click producer worker failed to start, events will buffer: ${describe(error)}`);
+      }
+    }
+
     clicks = new ClickProducer({
-      producer: kafkaProducer,
+      sink,
       capacity: env.CLICK_BUFFER_CAPACITY,
       batchSize: env.CLICK_BATCH_SIZE,
       flushIntervalMs: env.CLICK_FLUSH_INTERVAL_MS,
@@ -107,17 +159,7 @@ async function bootstrap(): Promise<void> {
       onError: log,
     });
 
-    // Connecting must not stop the process from serving redirects. If the broker is
-    // unreachable the buffer fills, the oldest events are discarded, and links keep
-    // working — which is the correct priority for this product.
-    try {
-      await kafkaProducer.connect();
-      clicks.start();
-      log(`kafka producer connected to ${env.KAFKA_BROKERS}`);
-    } catch (error) {
-      log(`kafka unavailable at startup, click events will buffer: ${describe(error)}`);
-      clicks.start();
-    }
+    clicks.start();
   }
 
   // One bridge per bridged counter, each remembering the total it last published. See
@@ -215,11 +257,14 @@ async function bootstrap(): Promise<void> {
         await server.close();
 
         if (clicks !== null) {
+          // Drains the buffer, waits for the worker to acknowledge every batch, and only
+          // then disconnects and terminates the thread. That ordering is what keeps "zero
+          // loss on clean shutdown" true now that the send happens off-thread.
           const flushed = await clicks.drainAndStop();
           process.stdout.write(`drained ${flushed} buffered click event(s)\n`);
         }
 
-        await kafkaProducer?.disconnect();
+        await inlineProducer?.disconnect();
         await links.close();
         redis?.disconnect();
         subscriber?.disconnect();

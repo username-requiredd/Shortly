@@ -401,9 +401,17 @@ Postgres burns 43% of a core during the first and 3.6% during the second, writin
 benchmark's own click events; the redirect itself needs **1.8× the CPU for identical work**.
 `pnpm bench:coresident` reproduces both halves and samples the per-container CPU. The
 scenario suite now isolates each scenario to the services it actually talks to, which is what
-[D14](PLAN.md) asked for all along. Full account, including the one cause that _is_ in the
-service — the click producer's flush costs ~3× on the tail at 800 rps — in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+[D14](PLAN.md) asked for all along.
+
+One cause _was_ in the service. `server.ts` promises that no Kafka problem can appear in a
+redirect's latency, which is true of the broker and was not true of the CPU: the flush timer
+ran on the request thread, and kafkajs's record-batch encoding held the event loop for
+**4.41 ms at p99 and up to 20 ms** per flush — ~2.2% of wall clock at 800 rps, which is
+exactly where a p99 lands. Our own serialisation was 0.14 ms of that. The producer now
+encodes and sends on a worker thread ([ADR 0014](docs/adr/0014-click-producer-on-a-worker-thread.md)),
+taking the worst-case block to **1.34 ms**, with zero loss on shutdown re-verified. The
+end-to-end confirmation of that win is honestly still missing — four attempts, all defeated
+by this laptop — and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) says so at length.
 
 ## Quickstart
 

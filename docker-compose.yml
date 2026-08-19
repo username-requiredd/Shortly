@@ -308,6 +308,10 @@ services:
       # the buffer long enough that SIGTERM actually exercises the drain path.
       KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
       CLICK_EVENTS_ENABLED: ${CLICK_EVENTS_ENABLED:-true}
+      # worker (default) keeps kafkajs's record-batch encoding off the thread answering
+      # redirects; inline is the pre-Phase-7d behaviour and the "before" half of the
+      # measurement in docs/BENCHMARKS.md, runnable against this same image.
+      CLICK_PRODUCER_MODE: ${CLICK_PRODUCER_MODE:-worker}
       CLICK_BUFFER_CAPACITY: ${CLICK_BUFFER_CAPACITY:-50000}
       CLICK_BATCH_SIZE: ${CLICK_BATCH_SIZE:-500}
       CLICK_FLUSH_INTERVAL_MS: ${CLICK_FLUSH_INTERVAL_MS:-200}

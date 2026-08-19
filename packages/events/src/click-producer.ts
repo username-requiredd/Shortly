@@ -1,11 +1,19 @@
 import { CompressionTypes } from 'kafkajs';
 import type { Producer } from 'kafkajs';
 import type { RawClickEvent } from './click-event';
+import type { BufferedClick, ClickBatchSink } from './click-sink';
+import { DirectSink } from './click-sink';
 import { RingBuffer } from './ring-buffer';
-import { TOPICS } from './topics';
 
 export interface ClickProducerOptions {
-  producer: Producer;
+  /**
+   * Encode and send on this thread. Convenient for tests and for any caller that is not
+   * on a latency-critical path; the redirect service passes a `sink` instead, because
+   * kafkajs's encoding was measured holding its event loop for up to 20 ms per flush.
+   */
+  producer?: Producer;
+  /** Takes precedence over `producer`. See ClickBatchSink for why this seam exists. */
+  sink?: ClickBatchSink;
   /** Events held before the oldest start being discarded. */
   capacity?: number;
   /** Flush when this many events are queued... */
@@ -35,12 +43,6 @@ export interface ClickProducerOptions {
   onError?: (message: string) => void;
 }
 
-/** An event plus the trace context observed when it was emitted. */
-interface BufferedClick {
-  event: RawClickEvent;
-  headers: Record<string, string> | undefined;
-}
-
 export interface ClickProducerStats {
   buffered: number;
   producedTotal: number;
@@ -56,11 +58,10 @@ export interface ClickProducerStats {
  * leader election, network partition — can reach into a redirect's latency.
  */
 export class ClickProducer {
-  private readonly producer: Producer;
+  private readonly sink: ClickBatchSink;
   private readonly buffer: RingBuffer<BufferedClick>;
   private readonly batchSize: number;
   private readonly flushIntervalMs: number;
-  private readonly compression: CompressionTypes;
   private readonly captureHeaders: () => Record<string, string> | undefined;
   private readonly onError: (message: string) => void;
 
@@ -72,6 +73,7 @@ export class ClickProducer {
 
   constructor({
     producer,
+    sink,
     capacity = 50_000,
     batchSize = 500,
     flushIntervalMs = 200,
@@ -79,11 +81,14 @@ export class ClickProducer {
     captureHeaders,
     onError,
   }: ClickProducerOptions) {
-    this.producer = producer;
+    if (sink === undefined && producer === undefined) {
+      throw new Error('ClickProducer needs either a sink or a producer');
+    }
+
+    this.sink = sink ?? new DirectSink(producer as Producer, compression);
     this.buffer = new RingBuffer<BufferedClick>(capacity);
     this.batchSize = batchSize;
     this.flushIntervalMs = flushIntervalMs;
-    this.compression = compression;
     this.captureHeaders = captureHeaders ?? ((): undefined => undefined);
     this.onError = onError ?? (() => undefined);
   }
@@ -137,22 +142,7 @@ export class ClickProducer {
         const batch = this.buffer.drain(this.batchSize);
         if (batch.length === 0) break;
 
-        await this.producer.send({
-          topic: TOPICS.raw,
-          // acks=1 rather than all: the leader acknowledging is enough for click
-          // analytics. Waiting for every replica would trade real throughput for a
-          // durability guarantee that a dropped click does not warrant.
-          acks: 1,
-          compression: this.compression,
-          messages: batch.map((buffered) => ({
-            // Keyed by link so every event for one link lands on one partition.
-            key: buffered.event.linkId,
-            value: JSON.stringify(buffered.event),
-            // W3C trace context, captured in the request that caused this click rather
-            // than here. See ClickProducerOptions.captureHeaders.
-            ...(buffered.headers === undefined ? {} : { headers: buffered.headers }),
-          })),
-        });
+        await this.sink.send(batch);
 
         sent += batch.length;
         this.producedTotal += batch.length;
@@ -194,6 +184,12 @@ export class ClickProducer {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
 
-    return this.flush();
+    const sent = await this.flush();
+
+    // Only after the final flush has been acknowledged. Closing a worker sink any earlier
+    // would terminate the thread holding the batch this drain exists to deliver.
+    await this.sink.close?.();
+
+    return sent;
   }
 }

@@ -49,6 +49,8 @@
     "bench:redirect": "powershell -NoProfile -File bench/run-baseline.ps1",
     "bench:chaos": "powershell -NoProfile -File bench/chaos.ps1",
     "bench:coresident": "powershell -NoProfile -File bench/coresident-load.ps1",
+    "bench:click-mode": "powershell -NoProfile -File bench/click-mode-ab.ps1",
+    "bench:click-flush": "node bench/click-flush.mjs",
     "bench:suite": "powershell -NoProfile -File bench/run-suite.ps1",
     "k8s:up": "powershell -NoProfile -File tools/k8s-up.ps1",
     "k8s:down": "powershell -NoProfile -File tools/k8s-down.ps1",

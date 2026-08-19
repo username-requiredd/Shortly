@@ -1071,6 +1071,59 @@ out to be the same problem seen from two directions.
 - **Read-replica routing is still not built**, and is now recorded as descoped rather than
   carried, per the label 7d already gave it.
 
+### Phase 7d follow-up 3 — the click producer moves off the request thread ✅
+
+The one cause of the redirect tail that was in the service rather than in the environment.
+
+- [x] Measure where a flush actually goes — `pnpm bench:click-flush`, in-container per D12,
+      with a 1 ms probe measuring **loop blocking** rather than flush wall time
+- [x] `ClickBatchSink` seam: `DirectSink` (as shipped) and `WorkerSink` (a worker thread)
+- [x] `CLICK_PRODUCER_MODE=worker|inline`, default `worker`; [ADR 0014](docs/adr/0014-click-producer-on-a-worker-thread.md)
+- [x] Zero-loss-on-SIGTERM re-verified with a real signal, and the e2e re-run against
+      containers
+- [ ] **An interleaved end-to-end A/B** — attempted four times, not obtained, see below
+
+**Verified:**
+
+| Check                          | Result                                                             |
+| ------------------------------ | ------------------------------------------------------------------ |
+| Tests                          | 309 pass (was 303; +6 for the worker sink)                         |
+| Where the flush time goes      | our `JSON.stringify` **0.14 ms** of a 4.41 ms block at 160 events  |
+| Loop blocked, 160-event flush  | **4.41 ms p99 / 20.03 ms max** inline vs **0.82 / 1.34** on a worker |
+| Fixed cost per `send`          | ~2.3 ms of blocking even at 16 events — which is why tuning the interval cancels out |
+| Worker mode, warm and isolated | **p99 5.21 ms at 800 rps** (inline measured 18–28 ms the same day) |
+| Zero loss on SIGTERM           | 400 buffered → `drained 400` → 400 rows, **0 lost**                |
+| e2e against containers         | **3/3**, click visible in the dashboard                            |
+
+**Deviations and caveats:**
+
+- **The headline claim is measured at the mechanism, not end to end, and four attempts at an
+  interleaved A/B failed.** Each protocol fixed the previous one's confound and introduced
+  another: not draining the topic let a backlog build and the run degraded monotonically
+  (17.74 → 228 → 932 → 1,260 ms); draining before each run wrote 50,000 rows into a 24 GB
+  table and pinned every pass at 450–630 ms regardless of mode; the same at 500 rps was
+  smaller but still 20–40× a clean run. By the fourth attempt, after eight hours of load, the
+  box could not reproduce any of the day's earlier numbers in any configuration. Full table
+  in `docs/BENCHMARKS.md`.
+- **The worker removes blocking, not CPU.** The encoding still happens on the same ten
+  vCPUs. On a box with headroom that is a large tail win; on a saturated one it is neutral at
+  best — and every failed attempt above is a measurement of a saturated box. This is the same
+  conclusion §16's scaling curve reached about this hardware, arrived at from a new direction.
+- **Two implementations of one sink**, against the "no speculative abstraction" rule. The
+  justification is that both are real: one ships, the other is the control in a published
+  measurement and the fallback if a worker misbehaves. It is one env var to revert.
+- **A fifth and sixth instance of the PowerShell stderr trap were found and fixed**, in
+  `shutdown-drain.ps1` and `chaos-redis.ps1`/`run-layers.ps1`. The first is the notable one:
+  it threw during cleanup *after* printing PASS, so a passing test exited 1. All `.ps1` files
+  were swept for the pattern rather than waiting for a seventh.
+- **`shutdown-drain.ps1` had never worked in this environment.** It hardcoded the API on port
+  3000 while `.env` publishes it on 3001, so it created no link, printed `link  ()` and failed
+  in SQL with `where link_id = ''`. It now reads `API_PORT` and refuses to continue without a
+  link. Phase 5 lost a benchmark to the identical mistake in the other direction.
+- **The flush interval remains untested**, as it was after the second follow-up. The fixed
+  per-send cost makes it very unlikely to be worth testing, and that reasoning is now
+  measured rather than asserted.
+
 **Phase 7 DoD (all slices):** `docs/database-optimization.md` complete with real
 `EXPLAIN ANALYZE` output ✅; Grafana dashboards committed and verified against live data (7b)
 ✅, and now screenshotted; kind pods running (7c) ✅.
@@ -1100,6 +1153,7 @@ out to be the same problem seen from two directions.
 | 0011 | Id allocation moves to a Postgres sequence          | 6              |
 | 0012 | Trace context captured at emit, not at produce      | 7b             |
 | 0013 | prometheus-adapter for HPA metrics, not KEDA        | 7c             |
+| 0014 | Click producer encodes and sends on a worker thread | 7d follow-up   |
 
 ## Risk register
 

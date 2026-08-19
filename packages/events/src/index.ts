@@ -16,6 +16,13 @@ export {
   type ClickProducerStats,
 } from './click-producer';
 export {
+  DirectSink,
+  toKafkaMessages,
+  type BufferedClick,
+  type ClickBatchSink,
+} from './click-sink';
+export { WorkerSink, type WorkerChannel, type WorkerSinkOptions } from './worker-sink';
+export {
   DLQ_RETENTION_MS,
   ENRICHED_RETENTION_MS,
   RAW_PARTITIONS,
