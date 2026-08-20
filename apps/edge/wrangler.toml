@@ -1,0 +1,31 @@
+name = "shortly-edge"
+main = "src/index.ts"
+
+# Pinned, not floating. Workers' runtime behaviour is versioned by this date, so leaving it
+# to drift would mean the bundle that was tested and the bundle that runs can differ in
+# semantics without a single line of source changing.
+compatibility_date = "2026-08-01"
+
+[vars]
+# Local default. `wrangler dev` runs on the host, so this is the host-published redirect
+# port from .env (8080), not the compose-internal one. A real deployment overrides it.
+ORIGIN_URL = "http://127.0.0.1:8080"
+
+# 'false' turns off click reporting, which is what the latency A/B needs in order to
+# separate "what the edge costs to answer" from "what reporting the answer costs".
+EDGE_CLICKS_ENABLED = "true"
+
+# CLICK_INGEST_TOKEN is deliberately NOT here. It is a shared secret with the origin, and a
+# value committed to an open repository is a published value — the same reasoning
+# config.ts applies to PASSWORD_COOKIE_SECRET. Local runs read it from .dev.vars (copy
+# .dev.vars.example); a real deployment sets it with `wrangler secret put`.
+
+[[kv_namespaces]]
+binding = "LINKS"
+# Placeholder. `wrangler dev` and the test pool both use a local Miniflare-backed namespace
+# and never read this; it exists because the binding requires it, and a real deployment
+# replaces it with the id `wrangler kv namespace create LINKS` prints.
+id = "local-development-placeholder"
+
+[observability]
+enabled = true

@@ -32,9 +32,20 @@ export class LinkCacheWriter {
     try {
       await this.redis.call('BF.ADD', cacheKeys.bloomCodes, code);
     } catch (error) {
-      // A missed BF.ADD costs a database query later, never a wrong answer: the filter
-      // is only ever consulted for its negative, and a code it has not seen simply falls
-      // through to Postgres.
+      // This used to say "a missed BF.ADD costs a database query later, never a wrong
+      // answer", on the reasoning that a code the filter has not seen falls through to
+      // Postgres. That is exactly backwards, and Phase 8a caught it in production data.
+      //
+      // BF.EXISTS returns 0 for a code the filter never saw, and `LinkCache.definitelyAbsent`
+      // reads 0 as authoritative — there are no false negatives in a Bloom filter, so
+      // "absent" is trusted. The read path then 404s the link AND writes a negative cache
+      // entry. A missed BF.ADD against a filter that is marked ready is therefore a
+      // **permanent wrong answer for a link that exists**, not a slower right one.
+      //
+      // It is still swallowed rather than thrown: failing link creation because a cache
+      // write failed would be worse, and the failure is recoverable — see
+      // `tools/bloom-backfill.mjs` and the runbook entry it points at. But it is a genuine
+      // availability event and the log line is the only warning of it.
       this.note('BF.ADD', error);
     }
   }

@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Workers are ESM and bundled by wrangler's esbuild, so this is the one package in the
+    // repo that does not use nodenext resolution. `bundler` is what matches how the code
+    // is actually built; nodenext would demand `.js` extensions on relative imports that
+    // the bundler neither needs nor wants.
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+
+    // No @types/node. The Workers runtime is not Node — `process`, `Buffer` and
+    // `node:crypto` do not exist here unless nodejs_compat is turned on, and having the
+    // Node types in scope would let code reference them and only fail at runtime.
+    // The second entry is what declares the `cloudflare:test` module the suite imports
+    // `env`, `createExecutionContext` and `waitOnExecutionContext` from.
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-pool-workers/types"],
+
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "vitest.config.ts"]
+}

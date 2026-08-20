@@ -9,6 +9,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # apps/edge builds and tests through wrangler, which otherwise phones home with usage
+  # telemetry. CI should not make a network call it does not need, and on a first run in a
+  # fresh container wrangler asks about it interactively.
+  WRANGLER_SEND_METRICS: false
+
 jobs:
   verify:
     name: lint / typecheck / build / test

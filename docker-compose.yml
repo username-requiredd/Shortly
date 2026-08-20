@@ -315,6 +315,11 @@ services:
       CLICK_BUFFER_CAPACITY: ${CLICK_BUFFER_CAPACITY:-50000}
       CLICK_BATCH_SIZE: ${CLICK_BATCH_SIZE:-500}
       CLICK_FLUSH_INTERVAL_MS: ${CLICK_FLUSH_INTERVAL_MS:-200}
+      # Shared secret with the edge Worker (Phase 8a). Empty by default, which leaves
+      # POST /internal/clicks unregistered entirely -- the right state for a stack with no
+      # edge in front of it. Set CLICK_INGEST_TOKEN in .env to turn it on, and make it
+      # match apps/edge/.dev.vars.
+      CLICK_INGEST_TOKEN: ${CLICK_INGEST_TOKEN:-}
       TRUST_PROXY: ${TRUST_PROXY:-false}
       # Observability. Tracing stays off unless an endpoint is given, so the default
       # `docker compose up` costs nothing; `--profile obs` plus OTEL_EXPORTER_OTLP_ENDPOINT

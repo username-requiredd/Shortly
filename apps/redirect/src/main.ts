@@ -220,6 +220,20 @@ async function bootstrap(): Promise<void> {
     emitClick: (context) => {
       clicks?.emit(createRawClickEvent(context));
     },
+    // Mounted only when a token is configured AND the pipeline is on. With
+    // CLICK_EVENTS_ENABLED=false there is no producer to hand events to, and an endpoint
+    // that accepted them and dropped them on the floor would be worse than one that 404s.
+    ...(env.CLICK_INGEST_TOKEN === undefined || clicks === null
+      ? {}
+      : {
+          acceptClicks: {
+            token: env.CLICK_INGEST_TOKEN,
+            // Straight into the same ring buffer the in-process path writes to, so an
+            // edge-served click and a locally-served one are indistinguishable by the time
+            // they reach Kafka — same topic, same batching, same shutdown drain.
+            emit: (event) => clicks?.emit(event),
+          },
+        }),
     ping: () => links.ping(),
     stats: () => ({
       cache: cache.stats,

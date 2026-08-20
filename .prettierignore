@@ -9,3 +9,7 @@ bench/results/
 **/dist/
 **/.next/
 **/generated/
+
+# Miniflare's local state for the edge Worker: a SQLite-backed KV store plus its own
+# metadata. Regenerable by `pnpm edge:publish`, and not ours to format.
+**/.wrangler/

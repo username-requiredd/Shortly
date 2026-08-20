@@ -87,6 +87,63 @@ In rough order of likelihood:
 
 ---
 
+## Valid links returning 404 (no alert fires for this)
+
+**Means:** a link that exists and is live in Postgres answers 404 at the redirect service,
+permanently, for every visitor. There is no alert for it and there cannot easily be one — to
+the service this is a successful, fast, correctly-cached response.
+
+**Cause, almost always: the code is missing from the Bloom filter while the filter is marked
+ready.** The negative from a Bloom filter is authoritative — a Bloom filter has no false
+negatives — so `LinkCache.definitelyAbsent` treats `BF.EXISTS -> 0` as proof, 404s the
+request and writes a negative cache entry. A code the filter never saw is therefore a
+permanent wrong answer, not a slower right one.
+
+Two ways a live code goes missing, both seen for real:
+
+1. **A re-seed after Redis lost the filter.** Redis runs without persistence here, so a
+   restart or flush empties it. `pnpm seed` then repopulates the filter with **only the codes
+   that seed run created** and writes the readiness marker — so every link created through
+   the API in between is now absent from a filter that readers trust. Phase 8a found
+   **8,539 of 108,541 live links (7.9%)** in exactly this state.
+2. **A `BF.ADD` failed on link creation.** It is swallowed on purpose so a cache problem
+   cannot fail a write, which means the log line is the only warning you get.
+
+**Diagnose:**
+
+```powershell
+curl.exe -s localhost:8080/internal/cache-stats     # bloomActive true, bloomRejects climbing?
+docker compose exec -T redis redis-cli BF.EXISTS bf:codes <code>   # 0 for a live link = this
+pnpm bloom:check                                    # counts every live code missing
+```
+
+`bloomRejects` climbing while real traffic is being served is the tell. `dbMisses` staying at
+zero alongside it means the filter is answering before Postgres is ever asked.
+
+**Fix, in order of preference:**
+
+```powershell
+pnpm bloom:backfill        # adds the missing codes, clears their negative cache entries
+```
+
+If the filter is badly wrong and you want correctness back in one command rather than one
+scan, disable the pre-check instead:
+
+```powershell
+docker compose exec -T redis redis-cli DEL bf:codes:ready
+docker compose restart redirect
+```
+
+Every lookup then falls through to Postgres — slower, and unambiguously correct. **The
+restart is required**: readers latch the flag on connect via `enableBloomIfReady`, not per
+request, so deleting the marker alone changes nothing until they reconnect.
+
+**Prevention:** `pnpm bench:edge` is currently the only thing in the repo that catches this,
+because it compares the origin's answers against link payloads projected straight from
+Postgres. That is how it was found.
+
+---
+
 ## ShortlyRedirectLatencyHigh
 
 **Means:** redirect p99 over 50 ms for five minutes. §2's target is 15 ms; the alert

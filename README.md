@@ -4,9 +4,11 @@ A Bitly-class link shortener, built to demonstrate three things with evidence ra
 adjectives: **layered caching**, a **measured redirect hot path**, and a **schema that
 stays fast at 50M+ click rows**.
 
-> **Status: Phase 7 of 8 complete — scale and observability.** The rule for this repo: if a
-> number is not in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with hardware, method, and a
-> reproducible script in [`bench/`](bench/), it does not appear here. See
+> **Status: Phases 0–7 complete, plus Phase 8a — an edge redirect on Workers KV.** The rule
+> for this repo: if a number is not in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with
+> hardware, method, and a reproducible script in [`bench/`](bench/), it does not appear here.
+> That rule is why Phase 8a ships an edge redirect and **no origin-vs-edge latency figure** —
+> the comparison measures distance, and this laptop has none to measure. See
 > [`PLAN.md`](PLAN.md) for the full plan, the target table, and an honest list of what was
 > missed.
 
@@ -413,9 +415,49 @@ taking the worst-case block to **1.34 ms**, with zero loss on shutdown re-verifi
 end-to-end confirmation of that win is honestly still missing — four attempts, all defeated
 by this laptop — and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) says so at length.
 
+## The edge redirect, and the number it does not report
+
+`apps/edge` is a Cloudflare Worker that answers redirects from Workers KV. It runs on real
+`workerd` via `wrangler dev`, and its tests run inside `workerd` too — but it is **not
+deployed**, and that shapes what can honestly be claimed for it.
+
+It answers exactly one case: an active, unexpired, unlimited, password-free link. Everything
+else is proxied to the origin with a header saying why — `origin:password`,
+`origin:click_limit`, `origin:kv_miss`. The three cases sent home are the three needing state
+or secrets the edge should not have: argon2 verification, an atomic counter, and the HTML
+interstitials. A KV miss proxies rather than 404s, because KV is a cache and Postgres is the
+source of truth.
+
+The interesting consequence is one this genre usually glosses over:
+
+> The edge does **not** reduce origin traffic. It removes the origin round trip from the
+> visitor's path and replaces it with one the visitor does not wait for.
+
+A Worker isolate can be evicted between any two requests with no shutdown hook, so it cannot
+be trusted to hold a click buffer — which is irreconcilable with the zero-loss guarantee the
+rest of the pipeline makes. So every edge-served redirect posts its click to the origin
+through `waitUntil`, into the same ring buffer, topic and shutdown drain as an origin-served
+one. Argued in [ADR 0015](docs/adr/0015-edge-redirect-on-workers-kv.md).
+
+**No origin-vs-edge latency number is published, and the benchmark refuses to print one.**
+That comparison measures distance — a Sydney visitor is ~250 ms from a Frankfurt origin
+before any code runs — and here both halves are the same laptop, where the distance is zero.
+A figure taken that way would be workerd-against-Fastify wearing a geography comparison's
+name. `pnpm bench:edge` reports what is local and true instead: **status parity** against the
+origin across a stratified sample, and the **decision mix**. Details in
+[docs/edge-redirect.md](docs/edge-redirect.md).
+
+That parity harness earned its place immediately. Fifty-five tests passed inside `workerd`
+while the bundle `wrangler` actually builds threw on every single request — `ulid` sniffed
+its environment, picked `nodeCrypto.randomBytes`, and workerd does not have it. The test pool
+and the bundler resolve that dependency to different builds, so the suite was exercising a
+code path the real Worker never runs. Running the artifact is not the same as running the
+tests.
+
 ## Quickstart
 
-Requires **Node 22**, **pnpm 9**, and **Docker**.
+Requires **Node 22**, **pnpm 9**, and **Docker**. Node 22 is not advisory: `wrangler` refuses
+to start below it.
 
 ```bash
 pnpm install
@@ -443,6 +485,7 @@ with a per-dependency breakdown when one is down.
 apps/
   api/         NestJS control plane on the Fastify adapter — links CRUD
   redirect/    Standalone Fastify. The hot path. No Prisma, no Nest, raw SQL
+  edge/        Cloudflare Worker on Workers KV. Local workerd only, never deployed
 packages/
   core/           Short code codec, alias/URL validation, blocklist. Pure, no I/O
   db/             Prisma schema, migrations, SQL that Prisma cannot express
@@ -493,21 +536,24 @@ credentials, and links back to the shortener itself are all refused.
 
 ## Commands
 
-| Command                                                     | Does                                                        |
-| ----------------------------------------------------------- | ----------------------------------------------------------- |
-| `pnpm dev:up` / `pnpm dev:down`                             | Start / stop the local stack                                |
-| `pnpm dev:reset`                                            | Tear down **including volumes**, then restart               |
-| `pnpm db:migrate`                                           | Create and apply a migration                                |
-| `pnpm db:studio`                                            | Prisma Studio                                               |
-| `pnpm seed`                                                 | Seed 100k links, write `bench/data/codes.txt`               |
-| `pnpm seed:bulk -- --rows 50000000`                         | COPY-seed click events, resumable, then rebuild the rollups |
-| `pnpm bench:codec`                                          | Short code encode/decode microbenchmark                     |
-| `pnpm bench:analytics`                                      | Analytics endpoint latency, and rollups vs raw              |
-| `pnpm bench:late-events`                                    | Out-of-order aggregation correctness                        |
-| `pnpm bench:hard-kill`                                      | `SIGKILL` mid-batch, assert no loss and no duplication      |
-| `pnpm docs:screenshots`                                     | Regenerate the dashboard and trace images above             |
-| `pnpm lint` / `pnpm typecheck` / `pnpm build` / `pnpm test` | What CI runs                                                |
-| `pnpm format`                                               | Write Prettier formatting                                   |
+| Command                                                     | Does                                                          |
+| ----------------------------------------------------------- | ------------------------------------------------------------- |
+| `pnpm dev:up` / `pnpm dev:down`                             | Start / stop the local stack                                  |
+| `pnpm dev:reset`                                            | Tear down **including volumes**, then restart                 |
+| `pnpm db:migrate`                                           | Create and apply a migration                                  |
+| `pnpm db:studio`                                            | Prisma Studio                                                 |
+| `pnpm seed`                                                 | Seed 100k links, write `bench/data/codes.txt`                 |
+| `pnpm seed:bulk -- --rows 50000000`                         | COPY-seed click events, resumable, then rebuild the rollups   |
+| `pnpm bench:codec`                                          | Short code encode/decode microbenchmark                       |
+| `pnpm bench:analytics`                                      | Analytics endpoint latency, and rollups vs raw                |
+| `pnpm bench:late-events`                                    | Out-of-order aggregation correctness                          |
+| `pnpm bench:hard-kill`                                      | `SIGKILL` mid-batch, assert no loss and no duplication        |
+| `pnpm docs:screenshots`                                     | Regenerate the dashboard and trace images above               |
+| `pnpm edge:publish`                                         | Project link payloads from Postgres into the local Workers KV |
+| `pnpm edge:dev`                                             | Run the edge Worker on workerd at `:8787`                     |
+| `pnpm bench:edge`                                           | Edge-vs-origin status parity and decision mix                 |
+| `pnpm lint` / `pnpm typecheck` / `pnpm build` / `pnpm test` | What CI runs                                                  |
+| `pnpm format`                                               | Write Prettier formatting                                     |
 
 Load tests run k6 as a container on the compose network — never against a published host
 port, because Docker Desktop proxies those through userspace and the extra hop corrupts

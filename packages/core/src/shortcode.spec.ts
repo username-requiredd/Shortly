@@ -107,16 +107,43 @@ describe('short code codec', () => {
 
   describe('mintShortCode', () => {
     it('never returns a reserved or profane code', async () => {
+      // `nextId` hands out a FRESH id on every call, because that is what the real
+      // allocator does — a block reserved from a Redis counter, never re-drawn.
+      //
+      // That detail is load-bearing and this test used to get it wrong. It cycled a
+      // generated array with `ids[cursor++ % ids.length]`, so a single-element array made
+      // every retry re-draw the same id, produce the same disallowed code, and exhaust the
+      // attempt budget — a `ShortCodeMintError` that looked like a codec bug and was
+      // really the fake allocator being unable to make progress. It failed roughly one run
+      // in two hundred; seed -901116927 found id 379812652167, which encodes to `osHIt33`
+      // and trips the profanity substring check.
+      //
+      // With fresh ids the property is effectively deterministic: 0.0025% of codes are
+      // disallowed and consecutive ids scatter across the keyspace (see
+      // non-enumerability), so eight attempts all failing has probability ~1e-37.
       await fc.assert(
-        fc.asyncProperty(fc.array(anyId(), { minLength: 1, maxLength: 32 }), async (ids) => {
-          let cursor = 0;
-          const nextId = () => ids[cursor++ % ids.length] ?? 0n;
+        fc.asyncProperty(anyId(), async (start) => {
+          let offset = 0n;
+          const nextId = () => (start + offset++) % KEYSPACE;
 
           const code = await mintShortCode(nextId);
           expect(isDisallowedCode(code)).toBe(false);
         }),
         { numRuns: 2_000 },
       );
+    });
+
+    it('skips a profane code and draws the next id', async () => {
+      // The companion to the reserved-word case below, and the exact code that exposed the
+      // flake above. Pinned as a literal so a blocklist change that stopped catching it
+      // fails here rather than silently widening what can be minted.
+      const profaneId = 379_812_652_167n;
+      expect(encodeShortCode(profaneId)).toBe('osHIt33');
+
+      const queue = [profaneId, 42n];
+      const code = await mintShortCode(() => queue.shift() ?? 0n);
+
+      expect(code).toBe(encodeShortCode(42n));
     });
 
     it('skips an id whose code is disallowed and draws the next one', async () => {

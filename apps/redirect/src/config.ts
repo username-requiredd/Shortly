@@ -101,6 +101,23 @@ const envSchema = z.object({
   CLICK_PRODUCER_MODE: z.enum(['worker', 'inline']).default('worker'),
 
   /**
+   * Shared secret the edge Worker presents on `POST /internal/clicks`.
+   *
+   * Unset — the default — means no edge is deployed, and the endpoint is not registered at
+   * all rather than registered and refusing. There is deliberately no fallback value, for
+   * the same reason PASSWORD_COOKIE_SECRET has none: this token authorises writes into the
+   * analytics pipeline, and a default compiled into an open repository is a published
+   * credential that would let anyone forge click events for any link.
+   *
+   * The 32-character floor is what stops it being set to something like `changeme` in a
+   * deployment where somebody wanted the endpoint on quickly.
+   */
+  CLICK_INGEST_TOKEN: z.preprocess(
+    (value) => (value === '' || value === 'none' ? undefined : value),
+    z.string().min(32).optional(),
+  ),
+
+  /**
    * Write one redirect log line in every N.
    *
    * The default is not a compromise between "some logging" and "not too much": at the

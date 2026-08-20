@@ -196,6 +196,173 @@ describe('redirect server', () => {
     });
   });
 
+  describe('clicks reported by the edge', () => {
+    const TOKEN = 'edge-ingest-token-at-least-32-characters';
+
+    const edgeEvent = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      eventId: '01J0000000000000000000000A',
+      schemaVersion: 1,
+      linkId: activeLink.id,
+      shortCode: 'JTcwrPw',
+      occurredAt: '2026-08-20T12:00:00.000Z',
+      ip: '203.0.113.9',
+      userAgent: 'Mozilla/5.0 (Macintosh)',
+      referrer: null,
+      acceptLanguage: 'en-GB',
+      ...overrides,
+    });
+
+    // Return type inferred deliberately: `inject` is overloaded, and naming
+    // `ReturnType<FastifyInstance['inject']>` picks the argument-less overload that returns
+    // a chainable builder rather than the promise this call actually produces.
+    const post = (server: FastifyInstance, body: unknown, token: string | null = TOKEN) =>
+      server.inject({
+        method: 'POST',
+        url: '/internal/clicks',
+        headers: {
+          // Set explicitly so the cases below reach the handler. Without it, a raw string
+          // payload is rejected by Fastify's own content-type negotiation with a 415 and
+          // the validation under test never runs.
+          'content-type': 'application/json',
+          ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+        },
+        payload: body as never,
+      });
+
+    it('is not registered at all when no token is configured', async () => {
+      // A 404 rather than a 401: a service with no edge in front of it should not advertise
+      // that this endpoint exists.
+      server = build();
+
+      const response = await post(server, { events: [edgeEvent()] });
+
+      expect(response.statusCode).toBe(404);
+    });
+
+    it('accepts a valid batch and hands each event to the producer', async () => {
+      const emit = jest.fn();
+      server = build({ acceptClicks: { token: TOKEN, emit } });
+
+      const response = await post(server, {
+        events: [edgeEvent(), edgeEvent({ eventId: '01J0000000000000000000000B' })],
+      });
+
+      expect(response.statusCode).toBe(202);
+      expect(response.json()).toEqual({ accepted: 2 });
+      expect(emit).toHaveBeenCalledTimes(2);
+    });
+
+    it("preserves the edge's event id and occurredAt rather than re-minting them", async () => {
+      // The whole point of minting at the edge: eventId is the pipeline's idempotency key
+      // and occurredAt is when the visitor actually clicked. If this endpoint regenerated
+      // either, a retried report would deduplicate as two clicks.
+      const emit = jest.fn();
+      server = build({ acceptClicks: { token: TOKEN, emit } });
+
+      await post(server, { events: [edgeEvent()] });
+
+      expect(emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventId: '01J0000000000000000000000A',
+          occurredAt: '2026-08-20T12:00:00.000Z',
+        }),
+      );
+    });
+
+    it.each([
+      ['no authorization header', null],
+      ['the wrong token', 'not-the-right-token-but-still-32-chars'],
+      ['a token that is a prefix of the real one', TOKEN.slice(0, 10)],
+    ])('rejects %s with 401 and emits nothing', async (_label, token) => {
+      const emit = jest.fn();
+      server = build({ acceptClicks: { token: TOKEN, emit } });
+
+      const response = await post(server, { events: [edgeEvent()] }, token);
+
+      expect(response.statusCode).toBe(401);
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      // Valid JSON, wrong shape — a bare string rather than the expected envelope.
+      ['a JSON body that is not an object', '"nonsense"'],
+      ['a JSON null', 'null'],
+      ['a body with no events key', { clicks: [] }],
+      ['events that are not an array', { events: 'one' }],
+    ])('rejects %s with 400', async (_label, body) => {
+      const emit = jest.fn();
+      server = build({ acceptClicks: { token: TOKEN, emit } });
+
+      const response = await post(server, body);
+
+      expect(response.statusCode).toBe(400);
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a bad schemaVersion', { schemaVersion: 2 }],
+      ['a non-uuid linkId', { linkId: 'not-a-uuid' }],
+      ['a short eventId', { eventId: 'too-short' }],
+      ['an unparseable occurredAt', { occurredAt: 'yesterday' }],
+      ['an unrecognised extra field', { sneaked: 'in' }],
+    ])('rejects an event with %s', async (_label, overrides) => {
+      const emit = jest.fn();
+      server = build({ acceptClicks: { token: TOKEN, emit } });
+
+      const response = await post(server, { events: [edgeEvent(overrides)] });
+
+      expect(response.statusCode).toBe(400);
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it('rejects the whole batch when one event is invalid, emitting none of it', async () => {
+      // All-or-nothing on purpose. A partial accept would leave the edge with no way to
+      // work out which events to retry.
+      const emit = jest.fn();
+      server = build({ acceptClicks: { token: TOKEN, emit } });
+
+      const response = await post(server, {
+        events: [edgeEvent(), edgeEvent({ linkId: 'not-a-uuid' }), edgeEvent()],
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it('refuses a batch larger than the cap rather than letting it evict the buffer', async () => {
+      const emit = jest.fn();
+      server = build({ acceptClicks: { token: TOKEN, emit } });
+
+      const response = await post(server, {
+        events: Array.from({ length: 501 }, () => edgeEvent()),
+      });
+
+      expect(response.statusCode).toBe(413);
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it('accepts an empty batch without complaint', async () => {
+      server = build({ acceptClicks: { token: TOKEN, emit: jest.fn() } });
+
+      const response = await post(server, { events: [] });
+
+      expect(response.statusCode).toBe(202);
+      expect(response.json()).toEqual({ accepted: 0 });
+    });
+
+    it('records nothing in the redirect histogram', async () => {
+      // The reason this route is in UNMEASURED. Without it every edge-reported click would
+      // land in shortly_redirect_duration_seconds as outcome="error", and at a high edge
+      // hit rate those would outnumber the real redirect observations.
+      server = build({ acceptClicks: { token: TOKEN, emit: jest.fn() } });
+
+      await post(server, { events: [edgeEvent()] });
+
+      expect(await observed('error', 'none')).toBe(0);
+      expect(await observed('redirect', 'l1')).toBe(0);
+    });
+  });
+
   describe('expiry, all three mechanisms, all from the cached payload', () => {
     it('410s a deactivated link rather than 404', async () => {
       server = build({ resolve: resolves({ ...activeLink, isActive: false }) });

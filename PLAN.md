@@ -7,8 +7,15 @@ This file is the source of truth for progress. It is updated at the end of every
 **Status:** Phase 7 complete, all four slices, plus two follow-up sessions: one closed §16's
 README screenshots, and one closed the §19 suite and the 12× redirect-latency gap it was
 blocked on. The scaling curve is measured and its bottleneck analysis says more about the
-measurement rig than the service, which was the point of reframing it. Phase 8 is stretch
-work and is not started.
+measurement rig than the service, which was the point of reframing it. **Phase 8a is
+complete** — a Cloudflare Worker redirect on Workers KV, running on real workerd, with the
+click path rebuilt around the fact that a Worker isolate cannot be trusted to hold a buffer.
+Phase 8b (custom domains + ACME) is not started.
+
+**Phase 8's first bullet asked for an origin-vs-edge latency comparison and it was not
+produced.** That number measures distance, and under D6 both halves run on one laptop where
+the distance is zero. It is recorded as unmeasured rather than approximated, and the
+benchmark refuses to print a latency figure at all.
 
 **Three §2 targets were missed and none was rounded up:** ingest throughput (6,265/s against
 10,000), cache hit ratio (93.6% and still climbing against ≥98%), and sustained rps (~2,900
@@ -1137,10 +1144,131 @@ The one cause of the redirect tail that was in the service rather than in the en
 `EXPLAIN ANALYZE` output ✅; Grafana dashboards committed and verified against live data (7b)
 ✅, and now screenshotted; kind pods running (7c) ✅.
 
-## Phase 8 — Stretch (only if 0–7 are genuinely done)
+## Phase 8 — Stretch
 
-- [ ] Cloudflare Worker edge redirect via Workers KV, origin-vs-edge latency comparison
-- [ ] Custom domains with automated SSL
+Split into two slices at the start of the 8a session, for the reason Phase 7 was split into
+four: the edge redirect and the custom-domain/ACME work are each a slice's worth on their
+own, and neither is improved by being rushed alongside the other.
+
+### Phase 8a — Edge redirect on Workers KV ✅
+
+- [x] `apps/edge`: a Cloudflare Worker answering the happy path from KV, proxying the rest
+- [x] `tools/kv-publish.mjs`: one-way projection from Postgres, with the delete-on-soft-delete
+      behaviour that "publish the live rows" gets wrong
+- [x] `POST /internal/clicks` on `apps/redirect` — bearer token, batch cap, body cap, same
+      zod schema, same ring buffer, same shutdown drain
+- [x] Tests run **inside workerd** via `@cloudflare/vitest-pool-workers`, not against a mock
+- [x] [ADR 0015](docs/adr/0015-edge-redirect-on-workers-kv.md) and
+      [docs/edge-redirect.md](docs/edge-redirect.md)
+- [x] `bench/edge-vs-origin.mjs` — status parity and decision mix
+- [ ] **The origin-vs-edge latency comparison — not obtained, and no number is published.**
+      It is not obtainable under D6; see below
+
+**Verified:**
+
+| Check                         | Result                                                             |
+| ----------------------------- | ------------------------------------------------------------------ |
+| Tests                         | **384 pass** (was 309; +55 edge, +19 redirect, +1 core regression) |
+| `pnpm lint` / `typecheck`     | 17/17 tasks each                                                   |
+| `pnpm build`                  | 11/11 tasks                                                        |
+| Worker bundle                 | **13.76 KiB / 4.58 KiB gzipped**, no `nodejs_compat`               |
+| Live edge redirect            | 302 to the right destination, headers **byte-identical to origin** |
+| Click delivered end to end    | 7 edge redirects → **7 rows in `click_events`**                    |
+| Status parity, edge vs origin | **321/321 agree** — after the Bloom repair below; 295/321 before   |
+| Decision mix, stratified      | 79.1% at the edge, 19.6% `kv_miss`, rest declined with a reason    |
+| Bloom filter repair           | **8,539 of 108,541 live links** were 404-ing; 0 afterwards         |
+
+**Deviations and caveats:**
+
+- **The headline deliverable of Phase 8's first bullet was not produced.** An origin-vs-edge
+  latency comparison is a measurement of _distance_ — the visitor's round trip to the origin
+  region — and under D6 both halves run on this laptop, where that distance is zero. Any
+  number taken here would be workerd-against-Fastify on one box wearing a geography
+  comparison's name, and it would be the most misleading figure in the repo. The benchmark
+  therefore reports parity and decision mix and **refuses to print a latency figure at all**.
+  Carried forward as unmeasured, alongside ADR 0003's p99-under-load claim.
+- **The parity harness immediately found a pre-existing origin bug that had nothing to do
+  with the edge: 8,539 of 108,541 live links — 7.9% — were returning a permanent 404.** The
+  first parity run failed 26 of 321, every one of them the edge correctly serving a 302 that
+  the origin 404-ed. The cause is the failure mode `link-cache.ts` warns about at its
+  greatest length, arrived at from a direction nobody had guarded: `seed-links.ts` rebuilds
+  the Bloom filter from **only the codes that seed run created** and then writes the
+  readiness marker, and Redis here has no persistence — so after a flush and a re-seed, every
+  link created through the API in between is absent from a filter readers trust. `BF.EXISTS`
+  returns 0, `definitelyAbsent` treats that as authoritative, and the link 404s forever.
+  Nothing alerts on it: to the service it is a fast, successful, correctly-cached response.
+  `tools/bloom-backfill.mjs` (`pnpm bloom:check` / `pnpm bloom:backfill`) repairs it, the
+  runbook has the entry, and parity went 295/321 → **321/321**.
+- **A property test in `@shortly/core` had been flaky since Phase 1 and failed during this
+  session's final verification.** `mintShortCode`'s fake allocator cycled a generated array
+  with `ids[cursor++ % ids.length]`, so a single-element array made every retry re-draw the
+  same id, produce the same disallowed code, and exhaust the attempt budget. The real
+  allocator reserves a block from a Redis counter and never re-draws, so the fake was
+  modelling the one property the retry depends on backwards. Seed `-901116927` found id
+  379812652167 → `osHIt33`, caught by the profanity substring check. It was reproduced from
+  the seed rather than dismissed as flake, which is what turned "ran again, passed" into a
+  diagnosis. `nextId` now hands out fresh ids; with a measured **0.0025%** disallowed rate,
+  eight attempts all failing has probability ~1e-37. The offending code is pinned as a
+  regression test.
+- **A load-bearing comment in `link-cache-writer.ts` said the exact opposite of the truth.**
+  It justified swallowing a failed `BF.ADD` on the grounds that "a code it has not seen simply
+  falls through to Postgres" — which is backwards, and is why the failure above was invisible
+  as a class. A missed `BF.ADD` against a ready filter is a permanent wrong answer. Corrected
+  in place, with what it used to claim recorded next to it.
+- **Fifty-five tests passing inside workerd did not stop the Worker 500-ing on its first real
+  request.** `ulid` sniffs its environment for a PRNG; in wrangler's bundle it chose
+  `nodeCrypto.randomBytes`, which workerd does not have, so every edge-served redirect threw.
+  The unit suite could not have caught it: `@cloudflare/vitest-pool-workers` and `wrangler`
+  resolve that dependency to different builds, so the tests exercised a code path the real
+  Worker never runs. It took driving an actual `wrangler dev` to find. **The test harness
+  running in the right runtime was not the same thing as testing the right artifact**, which
+  is the same lesson Phase 7b learned about images and Phase 5 learned about ports.
+- **Node 22 is now enforced, six phases after it was written down.** Phase 0 recorded host
+  Node 20.20.2 as a deviation to resolve "before Phase 2 benchmarking"; `engines` and
+  `.nvmrc` have said 22 the whole time and nothing checked. Wrangler refuses to start below
+  22, so `pnpm test` at the root now fails on Node 20. Node 22.8.0 was already installed
+  under nvm and simply not selected.
+- **pnpm's parallel fetch wedges on this connection, and three installs were killed before
+  that was diagnosed.** Resolution completes, the lockfile is written, then the fetch phase
+  stops with the store byte-identical and CPU frozen. A direct download of the same tarball
+  worked (31.4 MB at ~48 KB/s), so it is pnpm's concurrency, not the network.
+  `--network-concurrency=1` finished in 5m17s. The first two kills were the mistake the
+  `.npmrc` comment already warns about; the third was made on evidence.
+- **The edge does not reduce origin traffic**, only origin latency on the visitor's path. One
+  `POST /internal/clicks` per edge-served redirect, because a Worker isolate can be evicted
+  between any two requests and anything buffered in it is lost — which cannot be reconciled
+  with this project's zero-loss guarantee. Stated in the blunt form in ADR 0015.
+- **Importing `@shortly/core`'s barrel dragged `node:crypto` into the Worker** via
+  `api-key.ts`, demanding `nodejs_compat` and shipping API-key hashing to the edge for
+  nothing. A `./code-shape` subpath export cut the bundle from **30.27 KiB to 13.76 KiB**.
+- **`@shortly/edge` is the only vitest package in a jest repo.** Not a preference: the pool is
+  what runs tests inside workerd, and a Node-hosted `KVNamespace` mock would pass while the
+  real Worker failed. Its config is also the one place the published Cloudflare docs are
+  stale — `defineWorkersConfig` and `poolOptions.workers` were replaced by a Vite plugin in
+  pool 0.22, and `fetchMock` was removed outright with nothing in the shipped types
+  replacing it.
+- **19.6% of the parity sample was a KV miss**, which is the TTL working rather than a fault.
+  The publish of all 108,541 links took roughly an hour against Miniflare's local KV, and
+  entries carry a 3,600 s TTL, so the earliest-written ones had begun expiring before the last
+  were written. On a real namespace the write is far faster than the TTL; here the two are
+  the same order of magnitude. The number to read is the parity result, not the share.
+- **A fourth copy of one six-field shape** now exists (`ResolvedLink`, `CachedLink`,
+  `EdgeLink`, plus `EdgeClickEvent` restating `RawClickEvent`). Argued in ADR 0015: the
+  packages that hold the originals import ioredis, kafkajs and `node:worker_threads`, none of
+  which can enter a Worker bundle. Drift is caught at the boundary — the origin validates
+  every reported click against the real zod schema.
+
+### Phase 8b — Custom domains with automated SSL (not started)
+
+- [ ] `domains` CRUD and DNS TXT ownership verification (schema exists from D10)
+- [ ] Full ACME issuance against a local test CA (Pebble or step-ca in compose), covering
+      order → challenge → finalize → storage → renewal
+- [ ] SNI-based certificate selection on the redirect service
+- [ ] Host-based link resolution through `links.domain_id`
+- [ ] ADR, and an amendment to D10, which currently reads "deferred indefinitely"
+
+### Descoped
+
 - [ ] ~~ClickHouse~~ — descoped to an ADR (D8)
 
 ---
@@ -1163,18 +1291,20 @@ The one cause of the redirect tail that was in the service rather than in the en
 | 0012 | Trace context captured at emit, not at produce      | 7b             |
 | 0013 | prometheus-adapter for HPA metrics, not KEDA        | 7c             |
 | 0014 | Click producer encodes and sends on a worker thread | 7d follow-up   |
+| 0015 | Edge answers the happy path from Workers KV         | 8a             |
 
 ## Risk register
 
-| Risk                                                                | Mitigation                                                                                                                                                                                                                                                        |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 5k RPS unreachable with k6 co-resident                              | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint                                                                                                                                                                     |
-| Thermal throttling skews latency                                    | 3 runs, warmup discarded, median + spread, quiet machine                                                                                                                                                                                                          |
-| 7.6 GB VM too small for 50M rows                                    | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                                                                                                                                                                                          |
-| Scaling curve flattens at 2 pods                                    | Reframed as bottleneck analysis — a better artifact anyway                                                                                                                                                                                                        |
-| Phase 6 polish eats Phase 7                                         | Explicit guardrail: clean and dense is the bar                                                                                                                                                                                                                    |
-| MaxMind key unavailable (O2)                                        | Checked-in test mmdb + bring-your-own-key docs                                                                                                                                                                                                                    |
-| Docker Desktop port-proxy corrupts benchmarks                       | D12: k6 containerised on the compose network                                                                                                                                                                                                                      |
-| Transient registry failures read as permanent build breakage        | **Resolved in 7b.** `fetch-retries=5` in `.npmrc` + a BuildKit cache mount for the pnpm store, so a DNS blip retries instead of failing the build. Hit twice more during 7b — a failed `prisma generate` and a failed image pull — and retried through both times |
-| Observability instrumentation itself changes the numbers it reports | **Measured in 7b, not assumed.** Tracing costs 48% of the redirect p99 at 100% sampling and is committed at 5%. Every benchmark records the sampling ratio in force                                                                                               |
-| Alert rules that are wrong in ways only production reveals          | Two of the eight were wrong on first write and were caught by running them against a real quiet stack. Any rule whose naive form fires on an idle system now carries a traffic guard and a comment saying what it did before                                      |
+| Risk                                                                          | Mitigation                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 5k RPS unreachable with k6 co-resident                                        | Report L1-hit and L2-hit paths separately; normalise to per-core RPS; document the constraint                                                                                                                                                                                                                                                                                                    |
+| Thermal throttling skews latency                                              | 3 runs, warmup discarded, median + spread, quiet machine                                                                                                                                                                                                                                                                                                                                         |
+| 7.6 GB VM too small for 50M rows                                              | Raise to ~11 GB before Phase 5; tune `shared_buffers`; seed is resumable                                                                                                                                                                                                                                                                                                                         |
+| Scaling curve flattens at 2 pods                                              | Reframed as bottleneck analysis — a better artifact anyway                                                                                                                                                                                                                                                                                                                                       |
+| Phase 6 polish eats Phase 7                                                   | Explicit guardrail: clean and dense is the bar                                                                                                                                                                                                                                                                                                                                                   |
+| MaxMind key unavailable (O2)                                                  | Checked-in test mmdb + bring-your-own-key docs                                                                                                                                                                                                                                                                                                                                                   |
+| Docker Desktop port-proxy corrupts benchmarks                                 | D12: k6 containerised on the compose network                                                                                                                                                                                                                                                                                                                                                     |
+| Transient registry failures read as permanent build breakage                  | **Resolved in 7b.** `fetch-retries=5` in `.npmrc` + a BuildKit cache mount for the pnpm store, so a DNS blip retries instead of failing the build. Hit twice more during 7b — a failed `prisma generate` and a failed image pull — and retried through both times                                                                                                                                |
+| Observability instrumentation itself changes the numbers it reports           | **Measured in 7b, not assumed.** Tracing costs 48% of the redirect p99 at 100% sampling and is committed at 5%. Every benchmark records the sampling ratio in force                                                                                                                                                                                                                              |
+| Alert rules that are wrong in ways only production reveals                    | Two of the eight were wrong on first write and were caught by running them against a real quiet stack. Any rule whose naive form fires on an idle system now carries a traffic guard and a comment saying what it did before                                                                                                                                                                     |
+| A test harness in the right runtime mistaken for a test of the right artifact | **Realised in 8a.** 55 tests passed inside workerd while the bundle wrangler actually builds threw on every request, because the test pool and the bundler resolved one dependency differently. Any service whose tests do not run the shipped artifact needs a smoke run against that artifact; `bench/edge-vs-origin.mjs` is that run for the edge, and a status divergence is a non-zero exit |

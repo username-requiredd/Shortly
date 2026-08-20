@@ -50,6 +50,13 @@ coverage/
 .env.*
 !.env.example
 
+# Worker local secrets and local state. `.dev.vars` is the Workers equivalent of .env and
+# holds the click-ingest token; `.wrangler/` is Miniflare's local KV, which is a SQLite
+# database full of regenerable link payloads.
+.dev.vars
+!.dev.vars.example
+.wrangler/
+
 # benchmark input and output that is regenerated, not authored
 bench/data/
 bench/results/raw/

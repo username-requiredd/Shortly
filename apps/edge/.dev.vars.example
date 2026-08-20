@@ -1,0 +1,8 @@
+# Copy to .dev.vars (gitignored) before `pnpm --filter @shortly/edge dev`.
+#
+# Must match CLICK_INGEST_TOKEN in the repo-root .env, or the origin rejects every click
+# the edge reports with a 401 and the analytics pipeline silently receives nothing from
+# edge-served redirects.
+#
+# Obviously a local value. A real deployment uses `wrangler secret put CLICK_INGEST_TOKEN`.
+CLICK_INGEST_TOKEN=local-development-click-ingest-token-not-a-secret

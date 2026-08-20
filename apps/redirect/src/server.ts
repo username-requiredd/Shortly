@@ -7,6 +7,8 @@ import type {
 } from '@shortly/cache';
 import { RATE_LIMIT_POLICIES, rateLimitHeaders } from '@shortly/cache';
 import { isLookupCodeShape } from '@shortly/core';
+import type { RawClickEvent } from '@shortly/events';
+import { rawClickEventSchema } from '@shortly/events';
 import type {
   HotPathMetrics,
   RedirectOutcome,
@@ -15,6 +17,7 @@ import type {
   SampledLogger,
 } from '@shortly/observability';
 import { trace } from '@shortly/observability';
+import { timingSafeEqual } from 'node:crypto';
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { gonePage, notFoundPage, passwordPage, prefersHtml } from './pages';
@@ -28,6 +31,19 @@ import {
 
 /** Password guessing is limited far more tightly than anything else on this service. */
 const PASSWORD_ATTEMPT_POLICY = { limit: 10, windowSeconds: 600 };
+
+/**
+ * Most click events a single edge report may carry.
+ *
+ * The ring buffer holds 50,000 events and discards the oldest when full, so an unbounded
+ * batch is a way to evict every real click in the buffer with one request. The edge posts
+ * batches of one (see apps/edge/src/click.ts on why it does not buffer), so this is
+ * headroom for a future batching edge rather than a limit anything currently approaches.
+ */
+const MAX_CLICKS_PER_REPORT = 500;
+
+/** 256 KB. MAX_CLICKS_PER_REPORT events at ~3.5 KB each, which is far above a real one. */
+const CLICK_REPORT_BODY_LIMIT = 256 * 1024;
 
 /** Everything the pipeline needs from the request, captured at redirect time. */
 export interface ClickContext {
@@ -87,6 +103,21 @@ export interface RedirectDeps {
    * and returns.
    */
   emitClick: (input: ClickContext) => void;
+  /**
+   * Accepts click events that happened somewhere other than this process — currently the
+   * edge Worker, which serves the redirect itself and reports the click back here.
+   *
+   * Undefined removes `POST /internal/clicks` from the routing table entirely rather than
+   * leaving it mounted and refusing every call. An endpoint that accepts writes to the
+   * analytics pipeline should not exist at all in a deployment that has no edge in front
+   * of it, and "404" is a better answer to a scanner than "401".
+   */
+  acceptClicks?: {
+    /** Shared secret with the edge. Compared in constant time. */
+    token: string;
+    /** Hands one event to the same producer buffer `emitClick` writes to. */
+    emit: (event: RawClickEvent) => void;
+  };
   rateLimiter: LocalRateLimiter;
   metrics: HotPathMetrics;
   /** Serves /metrics. `refreshBridged` runs first; see the route. */
@@ -112,6 +143,7 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
     ping,
     stats,
     emitClick,
+    acceptClicks,
     rateLimiter,
     metrics,
     registry,
@@ -150,12 +182,23 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
   // hook below. Decorating with an object literal would hand every request the same one.
   server.decorateRequest('observation', null);
 
-  /** Routes that exist to be scraped or probed, and would otherwise dominate every metric. */
+  /**
+   * Routes that exist to be scraped or probed, and would otherwise dominate every metric.
+   *
+   * `/internal/clicks` is here for a sharper reason than the others. It is a POST, so it has
+   * no outcome or source label that means anything, and every call would therefore be
+   * recorded as `outcome="error", source="none"` — into the one histogram this whole project
+   * is measured by. One edge-served redirect produces exactly one of these, so at the edge
+   * hit rates the design is aiming for they would be the _majority_ of observations in
+   * `shortly_redirect_duration_seconds`. That is not a small distortion: it would invalidate
+   * every redirect latency number taken while an edge is in front of the service.
+   */
   const UNMEASURED = new Set([
     '/health/live',
     '/health/ready',
     '/metrics',
     '/internal/cache-stats',
+    '/internal/clicks',
   ]);
 
   server.addHook('onRequest', (request, _reply, done) => {
@@ -237,6 +280,72 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
   });
 
   server.get('/internal/cache-stats', () => stats());
+
+  if (acceptClicks !== undefined) {
+    /**
+     * Clicks for redirects this process did not serve.
+     *
+     * When the edge answers a redirect, the click still has to reach the same Kafka topic
+     * the in-process path writes to, or analytics quietly lose exactly the traffic the edge
+     * is best at serving. This is that door, and it is the one place in the service where
+     * an outside caller can write to the analytics pipeline — hence the bearer token, the
+     * batch cap, and the body limit.
+     *
+     * Events arrive fully formed: the edge mints the ULID and stamps `occurredAt` from its
+     * own clock, because that is where and when the click happened. Re-minting either here
+     * would break the idempotency key the ingest consumer deduplicates on.
+     */
+    server.post<{ Body: unknown }>(
+      '/internal/clicks',
+      { bodyLimit: CLICK_REPORT_BODY_LIMIT },
+      async (request, reply) => {
+        if (!authorised(request.headers.authorization, acceptClicks.token)) {
+          return reply.status(401).send({ error: 'unauthorized' });
+        }
+
+        const body = request.body;
+        const events =
+          typeof body === 'object' && body !== null
+            ? (body as { events?: unknown }).events
+            : undefined;
+
+        if (!Array.isArray(events)) {
+          return reply
+            .status(400)
+            .send({ error: 'bad_request', detail: 'events must be an array' });
+        }
+
+        if (events.length > MAX_CLICKS_PER_REPORT) {
+          return reply.status(413).send({ error: 'too_many_events', limit: MAX_CLICKS_PER_REPORT });
+        }
+
+        // Validated against the same zod schema the producer's own events satisfy, and
+        // all-or-nothing. A partially accepted batch would leave the edge with no way to
+        // tell what to retry, and `strict()` on the schema means an unrecognised field is
+        // a rejection rather than a silent drop — which is the point of versioning the
+        // event at all.
+        const parsed: RawClickEvent[] = [];
+        for (const candidate of events) {
+          const result = rawClickEventSchema.safeParse(candidate);
+          if (!result.success) {
+            return reply.status(400).send({
+              error: 'bad_request',
+              detail: result.error.issues[0]?.message ?? 'invalid click event',
+            });
+          }
+          parsed.push(result.data);
+        }
+
+        for (const event of parsed) {
+          acceptClicks.emit(event);
+        }
+
+        // 202, not 200: the events are buffered, not durably written. Claiming otherwise
+        // would be a lie about a pipeline whose whole design is asynchronous.
+        return reply.status(202).send({ accepted: parsed.length });
+      },
+    );
+  }
 
   server.get<{ Params: { code: string } }>('/p/:code', async (request, reply) => {
     const { code } = request.params;
@@ -440,4 +549,25 @@ function gone(
 
 function elapsedMs(startedAt: bigint): number {
   return Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+}
+
+/**
+ * Constant-time bearer check.
+ *
+ * `timingSafeEqual` throws on a length mismatch, so the lengths are compared first — and
+ * that comparison necessarily leaks the token's length. That is an acceptable leak and the
+ * standard one; what must not leak is how many leading bytes of a guess were correct, which
+ * is exactly what a plain `===` on a string would give away.
+ */
+function authorised(header: string | undefined, expected: string): boolean {
+  if (header === undefined) return false;
+
+  const prefix = 'Bearer ';
+  if (!header.startsWith(prefix)) return false;
+
+  const supplied = Buffer.from(header.slice(prefix.length), 'utf8');
+  const token = Buffer.from(expected, 'utf8');
+
+  if (supplied.length !== token.length) return false;
+  return timingSafeEqual(supplied, token);
 }

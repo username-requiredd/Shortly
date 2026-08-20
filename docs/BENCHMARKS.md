@@ -1109,9 +1109,44 @@ of that trap in this project.
 
 ---
 
+## Phase 8a — the origin-vs-edge comparison, and why there is no table here
+
+If you came to this file looking for the edge redirect's latency, it is not here, and its
+absence is deliberate rather than an omission.
+
+The reason to run a redirect at the edge is to delete the visitor's round trip to the origin
+region. A visitor in Sydney is ~250 ms from an origin in Frankfurt before a single line of
+code executes, and no amount of work on a 6.54 ms p99 touches that number. **It is a
+measurement of distance.**
+
+Under [D6](../PLAN.md) this project does not deploy, so `wrangler dev` and the origin are the
+same laptop. The distance the edge exists to remove is zero in anything measurable here and
+is not zero in reality. What could be measured is workerd against Fastify on one box — a
+runtime comparison, wearing a geography comparison's name, published under a heading that
+invites exactly the wrong reading. Given §4's rule about numbers, printing it would be worse
+than printing nothing.
+
+So `pnpm bench:edge` measures what is local and true — **status parity** against the origin
+across a stratified sample, and the **decision mix** — and states in its own output that it
+is not a latency comparison. It is a correctness harness that happens to live in `bench/`.
+
+It earned that place on its first real run. The Worker passed 55 tests inside `workerd` and
+then returned **500 on every request** against the bundle `wrangler` actually builds: `ulid`
+sniffs its environment for a PRNG, chose `nodeCrypto.randomBytes`, and workerd has no such
+function. `@cloudflare/vitest-pool-workers` and `wrangler` resolve that dependency to
+different builds, so the suite was exercising a code path the deployed Worker never runs.
+A 500 at the edge against a 302 at the origin is precisely the divergence this harness
+reports, and it is the only thing in the project that would have caught it.
+
+See [ADR 0015](adr/0015-edge-redirect-on-workers-kv.md) and
+[edge-redirect.md](edge-redirect.md).
+
 ## Not yet measured
 
 Recorded so the gaps are visible rather than implied:
+
+- **Origin-vs-edge redirect latency.** Not obtainable on one machine; see the section above.
+  Needs a real deployment and a client that is genuinely far from the origin.
 
 - **Hit ratio at true steady state.** 93.6% and climbing after four minutes of warm-up;
   the ≥98% target needs a much longer warm period to test honestly.

@@ -4,10 +4,15 @@
   "private": true,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "// exports": "./code-shape exists for the Cloudflare Worker. The barrel re-exports api-key.ts, which imports node:crypto -- fine in every Node service, but in a Worker it demands the nodejs_compat flag and bundles API-key hashing into the edge for nothing. code-shape.ts reaches only alias.ts and blocklist.ts, both pure. The comment lives here rather than inside `exports` because an exports map may not mix keys that start with '.' and keys that do not.",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./code-shape": {
+      "types": "./dist/code-shape.d.ts",
+      "default": "./dist/code-shape.js"
     }
   },
   "files": [
