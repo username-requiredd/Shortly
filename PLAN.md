@@ -1018,16 +1018,16 @@ out to be the same problem seen from two directions.
 
 **Verified:**
 
-| Check                          | Result                                                                       |
-| ------------------------------ | ---------------------------------------------------------------------------- |
-| §19 suite                      | **5 of 5 + chaos**, no threshold relaxed                                     |
-| `redirect-hot` @ 500/s         | **p99 6.54 ms** against a 15 ms budget; 0 of 30,001 failed                   |
-| Same scenario, full stack      | p99 66.82 ms (21.74–68.34) vs **4.32 ms** (4.05–4.43) isolated — **15×**     |
-| Co-resident CPU                | postgres 43.3% vs 3.6%; redirect **56.1% vs 31.0% for identical work**       |
-| Cold vs warmed, 800/s          | p99 33.07 → **13.17 ms** — a fail and a pass of the same threshold           |
-| Click pipeline on the tail     | p99 8.29/6.78 ms off vs 20.08/27.87 ms on, interleaved — **~3×**             |
-| Server-side vs client-side     | handler p99 2.72–5.12 ms against k6's 4.32–13.17 — **2.4–2.6× divergence**   |
-| Chaos, Kafka down              | passed, **0 click events dropped**, redirect p99 held                        |
+| Check                      | Result                                                                     |
+| -------------------------- | -------------------------------------------------------------------------- |
+| §19 suite                  | **5 of 5 + chaos**, no threshold relaxed                                   |
+| `redirect-hot` @ 500/s     | **p99 6.54 ms** against a 15 ms budget; 0 of 30,001 failed                 |
+| Same scenario, full stack  | p99 66.82 ms (21.74–68.34) vs **4.32 ms** (4.05–4.43) isolated — **15×**   |
+| Co-resident CPU            | postgres 43.3% vs 3.6%; redirect **56.1% vs 31.0% for identical work**     |
+| Cold vs warmed, 800/s      | p99 33.07 → **13.17 ms** — a fail and a pass of the same threshold         |
+| Click pipeline on the tail | p99 8.29/6.78 ms off vs 20.08/27.87 ms on, interleaved — **~3×**           |
+| Server-side vs client-side | handler p99 2.72–5.12 ms against k6's 4.32–13.17 — **2.4–2.6× divergence** |
+| Chaos, Kafka down          | passed, **0 click events dropped**, redirect p99 held                      |
 
 **Deviations and caveats:**
 
@@ -1085,15 +1085,15 @@ The one cause of the redirect tail that was in the service rather than in the en
 
 **Verified:**
 
-| Check                          | Result                                                             |
-| ------------------------------ | ------------------------------------------------------------------ |
-| Tests                          | 309 pass (was 303; +6 for the worker sink)                         |
-| Where the flush time goes      | our `JSON.stringify` **0.14 ms** of a 4.41 ms block at 160 events  |
-| Loop blocked, 160-event flush  | **4.41 ms p99 / 20.03 ms max** inline vs **0.82 / 1.34** on a worker |
+| Check                          | Result                                                                               |
+| ------------------------------ | ------------------------------------------------------------------------------------ |
+| Tests                          | 309 pass (was 303; +6 for the worker sink)                                           |
+| Where the flush time goes      | our `JSON.stringify` **0.14 ms** of a 4.41 ms block at 160 events                    |
+| Loop blocked, 160-event flush  | **4.41 ms p99 / 20.03 ms max** inline vs **0.82 / 1.34** on a worker                 |
 | Fixed cost per `send`          | ~2.3 ms of blocking even at 16 events — which is why tuning the interval cancels out |
-| Worker mode, warm and isolated | **p99 5.21 ms at 800 rps** (inline measured 18–28 ms the same day) |
-| Zero loss on SIGTERM           | 400 buffered → `drained 400` → 400 rows, **0 lost**                |
-| e2e against containers         | **3/3**, click visible in the dashboard                            |
+| Worker mode, warm and isolated | **p99 5.21 ms at 800 rps** (inline measured 18–28 ms the same day)                   |
+| Zero loss on SIGTERM           | 400 buffered → `drained 400` → 400 rows, **0 lost**                                  |
+| e2e against containers         | **3/3**, click visible in the dashboard                                              |
 
 **Deviations and caveats:**
 
@@ -1114,7 +1114,7 @@ The one cause of the redirect tail that was in the service rather than in the en
   measurement and the fallback if a worker misbehaves. It is one env var to revert.
 - **A fifth and sixth instance of the PowerShell stderr trap were found and fixed**, in
   `shutdown-drain.ps1` and `chaos-redis.ps1`/`run-layers.ps1`. The first is the notable one:
-  it threw during cleanup *after* printing PASS, so a passing test exited 1. All `.ps1` files
+  it threw during cleanup _after_ printing PASS, so a passing test exited 1. All `.ps1` files
   were swept for the pattern rather than waiting for a seventh.
 - **`shutdown-drain.ps1` had never worked in this environment.** It hardcoded the API on port
   3000 while `.env` publishes it on 3001, so it created no link, printed `link  ()` and failed
@@ -1123,6 +1123,15 @@ The one cause of the redirect tail that was in the service rather than in the en
 - **The flush interval remains untested**, as it was after the second follow-up. The fixed
   per-send cost makes it very unlikely to be worth testing, and that reasoning is now
   measured rather than asserted.
+- **CI's format check was red on `main` and nobody noticed**, because every verification this
+  phase ran was `lint` / `typecheck` / `test` locally and none of them is `format:check`.
+  Prettier had never been run over the worker-sink files or `bench/server-side-latency.mjs`.
+  The sweep changes no prose, no code behaviour and no measured number: what it touches is
+  column padding, line wrapping, markdown table rules and `*emphasis*` → `_emphasis_`. It
+  needed a `.prettierignore` first: without one the check also walks `dist/`, `.next/`,
+  `generated/`
+  and `bench/results/`, and the last of those is machine-written run output that must not be
+  reformatted or the nightly job commits whitespace churn alongside its numbers.
 
 **Phase 7 DoD (all slices):** `docs/database-optimization.md` complete with real
 `EXPLAIN ANALYZE` output ✅; Grafana dashboards committed and verified against live data (7b)

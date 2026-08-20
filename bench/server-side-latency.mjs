@@ -117,7 +117,10 @@ function report(before, after) {
 
   const deltas = [];
   for (const [le, afterValue] of after.buckets) {
-    deltas.push([le === '+Inf' ? Infinity : Number(le), afterValue - (before.buckets.get(le) ?? 0)]);
+    deltas.push([
+      le === '+Inf' ? Infinity : Number(le),
+      afterValue - (before.buckets.get(le) ?? 0),
+    ]);
   }
   deltas.sort((a, b) => a[0] - b[0]);
 
@@ -138,7 +141,9 @@ function report(before, after) {
   process.stdout.write(`| p50 (ms) | ${ms(p50)} |\n`);
   process.stdout.write(`| p95 (ms) | ${ms(p95)} |\n`);
   process.stdout.write(`| p99 (ms) | ${ms(p99)} |\n`);
-  process.stdout.write(`| mean (ms) | ${(((after.sum - before.sum) / count) * 1000).toFixed(2)} |\n`);
+  process.stdout.write(
+    `| mean (ms) | ${(((after.sum - before.sum) / count) * 1000).toFixed(2)} |\n`,
+  );
 
   const cpu = after.gauges.get('process_cpu_seconds_total');
   const cpuBefore = before.gauges.get('process_cpu_seconds_total');
@@ -146,12 +151,16 @@ function report(before, after) {
     process.stdout.write(`| CPU seconds burned | ${(cpu - cpuBefore).toFixed(2)} |\n`);
   }
 
-  process.stdout.write('\nevent loop lag, as of the second scrape (prom-client sliding window)\n\n');
+  process.stdout.write(
+    '\nevent loop lag, as of the second scrape (prom-client sliding window)\n\n',
+  );
   process.stdout.write('| metric | ms |\n| --- | --- |\n');
   for (const name of ['nodejs_eventloop_lag_mean_seconds', 'nodejs_eventloop_lag_p99_seconds']) {
     const value = after.gauges.get(name);
     if (value !== undefined) {
-      process.stdout.write(`| ${name.replace('nodejs_eventloop_lag_', '')} | ${(value * 1000).toFixed(2)} |\n`);
+      process.stdout.write(
+        `| ${name.replace('nodejs_eventloop_lag_', '')} | ${(value * 1000).toFixed(2)} |\n`,
+      );
     }
   }
 

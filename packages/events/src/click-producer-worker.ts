@@ -23,9 +23,7 @@ export interface ClickWorkerData {
 }
 
 /** main -> worker */
-export type ToWorker =
-  | { type: 'batch'; id: number; batch: BufferedClick[] }
-  | { type: 'stop' };
+export type ToWorker = { type: 'batch'; id: number; batch: BufferedClick[] } | { type: 'stop' };
 
 /** worker -> main */
 export type FromWorker =

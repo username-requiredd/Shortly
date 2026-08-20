@@ -77,7 +77,8 @@ class FakeWorker implements WorkerChannel {
   }
 
   get batches(): BufferedClick[][] {
-    return this.posted.filter((m): m is Extract<ToWorker, { type: 'batch' }> => m.type === 'batch')
+    return this.posted
+      .filter((m): m is Extract<ToWorker, { type: 'batch' }> => m.type === 'batch')
       .map((m) => m.batch);
   }
 }

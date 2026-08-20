@@ -392,10 +392,10 @@ ten-vCPU laptop, and two of them — the ingest consumer and the aggregator — 
 the benchmark: every redirect emits a click event, so a redirect load test manufactures work
 for the processes it is competing with. Same commit, same 500 rps, same protocol:
 
-| Stack                                        |                   p99 |
-| -------------------------------------------- | --------------------: |
+| Stack                                        |                        p99 |
+| -------------------------------------------- | -------------------------: |
 | Full stack (twelve containers)               | **66.82 ms** (21.74–68.34) |
-| `api`, `web`, `ingest`, `aggregator` stopped | **4.32 ms** (4.05–4.43) |
+| `api`, `web`, `ingest`, `aggregator` stopped |    **4.32 ms** (4.05–4.43) |
 
 Postgres burns 43% of a core during the first and 3.6% during the second, writing the
 benchmark's own click events; the redirect itself needs **1.8× the CPU for identical work**.

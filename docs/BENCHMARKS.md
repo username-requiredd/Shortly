@@ -851,10 +851,10 @@ aggregator running beside it.
 Same commit, same scenario, same 500 rps, §5 protocol on both sides — warmup discarded,
 3 × 60 s, median with min–max spread:
 
-| Stack                                             |            p50 |               p95 |                   p99 |       max |
-| ------------------------------------------------- | -------------: | ----------------: | --------------------: | --------: |
+| Stack                                                |              p50 |                p95 |                     p99 |       max |
+| ---------------------------------------------------- | ---------------: | -----------------: | ----------------------: | --------: |
 | Full compose stack, as `docker compose up` leaves it | 1.41 (1.08–1.47) | 16.00 (6.82–26.33) | **66.82 (21.74–68.34)** | 433.25 ms |
-| `api`, `web`, `ingest`, `aggregator` stopped      | 0.55 (0.55–0.58) |  1.92 (1.85–2.05) |   **4.32 (4.05–4.43)** |  21.32 ms |
+| `api`, `web`, `ingest`, `aggregator` stopped         | 0.55 (0.55–0.58) |   1.92 (1.85–2.05) |    **4.32 (4.05–4.43)** |  21.32 ms |
 
 **15× on the p99**, and the isolated figure is inside §2's 15 ms budget and consistent with
 Phase 2's 3.26 ms. Read the spreads as well as the medians: the busy configuration varies 3×
@@ -865,15 +865,15 @@ busy and the run should be repeated" was describing exactly this.
 each, so the mechanism is measured rather than assumed. 100 = one core; the busy phase runs
 first, deliberately, because heat can then only bias against the hypothesis.
 
-| Container                       |      busy | quiet |
-| ------------------------------- | --------: | ----: |
-| postgres                        |      43.3 |   3.6 |
-| ingest                          |      32.6 |   0.0 |
-| redpanda                        |      30.0 |   2.6 |
-| aggregator                      |      19.2 |   0.0 |
-| redis                           |       9.3 |   4.0 |
-| **redirect**                    |  **56.1** |  31.0 |
-| k6 (the generator itself)       |      57.8 |  40.3 |
+| Container                        |      busy | quiet |
+| -------------------------------- | --------: | ----: |
+| postgres                         |      43.3 |   3.6 |
+| ingest                           |      32.6 |   0.0 |
+| redpanda                         |      30.0 |   2.6 |
+| aggregator                       |      19.2 |   0.0 |
+| redis                            |       9.3 |   4.0 |
+| **redirect**                     |  **56.1** |  31.0 |
+| k6 (the generator itself)        |      57.8 |  40.3 |
 | **total**, incl. minio/pgbouncer | **253.0** |  84.0 |
 
 Two rows carry the argument. **Postgres at 43% is not answering redirects** — the hit ratio
@@ -899,7 +899,7 @@ the rest for the duration.
 §5.3 asks for one, and the runner had dropped it along with the three-run median as though
 they were the same economy. They are not the same rule: the median is about averaging noise,
 the warmup is about **which code path is under test**. `redirect-hot.js` carries §2's
-*cache-hit* budget, so a run that starts against an empty L1 spends its first seconds
+_cache-hit_ budget, so a run that starts against an empty L1 spends its first seconds
 measuring the miss path, and the tail keeps the evidence.
 
 Same 60-second run at 800 rps on an isolated stack, cold versus warmed:
@@ -920,9 +920,9 @@ and not true of the flush's own CPU work.
 Four 60-second runs at 800 rps on an isolated stack, interleaved OFF / ON / ON / OFF so that
 drift cannot masquerade as an effect:
 
-| `CLICK_EVENTS_ENABLED` |            p50 |            p95 |                p99 |
-| ---------------------- | -------------: | -------------: | -----------------: |
-| `false`                | 475 µs, 518 µs | 2.18, 2.24 ms | **8.29, 6.78 ms**  |
+| `CLICK_EVENTS_ENABLED` |            p50 |           p95 |                 p99 |
+| ---------------------- | -------------: | ------------: | ------------------: |
+| `false`                | 475 µs, 518 µs | 2.18, 2.24 ms |   **8.29, 6.78 ms** |
 | `true` (shipped)       | 650 µs, 643 µs | 7.66, 8.48 ms | **20.08, 27.87 ms** |
 
 **~3× on the tail, ~1.3× on the median.** That shape is a periodic burst rather than a
@@ -949,11 +949,11 @@ because it needed Prometheus, and Prometheus lives behind the `obs` profile, whi
 during a benchmark. `bench/server-side-latency.mjs` scrapes `/metrics` directly and diffs two
 snapshots instead.
 
-| Configuration                    |             k6 p99 | `shortly_redirect_duration_seconds` p99 |
-| -------------------------------- | -----------------: | --------------------------------------: |
-| Full stack, 500 rps              |           12.94 ms |                                 5.12 ms |
-| Isolated, 500 rps                | 4.32 ms (3-run median) |                             2.72 ms |
-| Isolated and warmed, 800 rps     |           13.17 ms |                                 5.10 ms |
+| Configuration                |                 k6 p99 | `shortly_redirect_duration_seconds` p99 |
+| ---------------------------- | ---------------------: | --------------------------------------: |
+| Full stack, 500 rps          |               12.94 ms |                                 5.12 ms |
+| Isolated, 500 rps            | 4.32 ms (3-run median) |                                 2.72 ms |
+| Isolated and warmed, 800 rps |               13.17 ms |                                 5.10 ms |
 
 The handler is consistently **2.4–2.6× faster than the client sees**. The histogram spans
 Fastify's `onRequest` to `onResponse`, so what the difference contains is the time a request
@@ -1042,12 +1042,12 @@ end to end, after four attempts. What can be said:
 
 The four failed attempts, all interleaved inline/worker/worker/inline, all at 60 s per run:
 
-| Protocol                         | Results in sequence (p99)              | Why it is unreadable                                             |
-| -------------------------------- | -------------------------------------- | ---------------------------------------------------------------- |
-| No drain, 800 rps                | 17.74 → 228.11 → 932.26 → 1,260 ms    | Monotonic collapse: 48k events per run into a topic nothing consumes |
-| Drain between runs, 800 rps      | 473.01 / 462.03 / 627.98 / 444.50 ms  | The drain writes ~50,000 rows into a 24 GB table just before each run |
-| Drain between runs, 500 rps      | 115.26 / 203.37 / 149.60 / 105.24 ms  | Same artefact, smaller; still 20–40× a clean run                  |
-| Back-to-back, worker first       | worker 300.28, inline 376.25 ms       | Eight hours of continuous load; no configuration reproduced the morning's numbers |
+| Protocol                    | Results in sequence (p99)            | Why it is unreadable                                                              |
+| --------------------------- | ------------------------------------ | --------------------------------------------------------------------------------- |
+| No drain, 800 rps           | 17.74 → 228.11 → 932.26 → 1,260 ms   | Monotonic collapse: 48k events per run into a topic nothing consumes              |
+| Drain between runs, 800 rps | 473.01 / 462.03 / 627.98 / 444.50 ms | The drain writes ~50,000 rows into a 24 GB table just before each run             |
+| Drain between runs, 500 rps | 115.26 / 203.37 / 149.60 / 105.24 ms | Same artefact, smaller; still 20–40× a clean run                                  |
+| Back-to-back, worker first  | worker 300.28, inline 376.25 ms      | Eight hours of continuous load; no configuration reproduced the morning's numbers |
 
 Each protocol fixed the previous one's confound and introduced another. Draining the broker
 substitutes Postgres write load for broker backlog; not draining lets the backlog grow. By
@@ -1074,14 +1074,14 @@ scenario.
 Commit `f85ce8f` + this session's runner changes · 2026-08-19 · i7-1255U, 10 vCPU / 10.7 GB
 Docker VM · sampled logging 1/1000, tracing off · k6 containerised on the compose network.
 
-| Scenario        |   Offered | Threshold (from §2)          | Measured                                     |
-| --------------- | --------: | ---------------------------- | -------------------------------------------- |
-| `redirect-hot`  |     500/s | p99 < 15 ms, err < 1%        | **p99 6.54 ms**, p50 639 µs, 0 of 30,001 failed |
-| `redirect-cold` |     250/s | p99 < 60 ms, err < 1%        | **p99 8.16 ms**, p50 1.38 ms, 0 of 15,000 failed |
-| `redirect-scan` |     500/s | p99 < 15 ms, checks > 99%    | **p99 3.26 ms**, 30,001 of 30,001 refused as 404 |
-| `create-links`  |      20/s | p99 < 250 ms, created > 99%  | **p99 15.6 ms**, 1,201 of 1,201 created       |
-| `mixed` (95/4/1) |    500/s | redirect p99 < 15 ms, analytics p95 < 200 ms, create p99 < 250 ms | **5.77 / 7.06 / 15.37 ms**, mix measured 95.1/3.9/1.0 |
-| `chaos`         |     500/s | SLO holds through each failure | **both passed**, 0 click events dropped     |
+| Scenario         | Offered | Threshold (from §2)                                               | Measured                                              |
+| ---------------- | ------: | ----------------------------------------------------------------- | ----------------------------------------------------- |
+| `redirect-hot`   |   500/s | p99 < 15 ms, err < 1%                                             | **p99 6.54 ms**, p50 639 µs, 0 of 30,001 failed       |
+| `redirect-cold`  |   250/s | p99 < 60 ms, err < 1%                                             | **p99 8.16 ms**, p50 1.38 ms, 0 of 15,000 failed      |
+| `redirect-scan`  |   500/s | p99 < 15 ms, checks > 99%                                         | **p99 3.26 ms**, 30,001 of 30,001 refused as 404      |
+| `create-links`   |    20/s | p99 < 250 ms, created > 99%                                       | **p99 15.6 ms**, 1,201 of 1,201 created               |
+| `mixed` (95/4/1) |   500/s | redirect p99 < 15 ms, analytics p95 < 200 ms, create p99 < 250 ms | **5.77 / 7.06 / 15.37 ms**, mix measured 95.1/3.9/1.0 |
+| `chaos`          |   500/s | SLO holds through each failure                                    | **both passed**, 0 click events dropped               |
 
 **The chaos sweep's Kafka half ran for the first time here.** Phase 7d recorded that only the
 Redis scenario had ever been exercised. It passes: killing the broker mid-run does not move

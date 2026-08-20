@@ -43,7 +43,7 @@ click pipeline was measured costing the redirect tail in `docs/BENCHMARKS.md`.
 
 Free, and it was the first thing tried. The fixed per-send cost makes it a wash: 20 ms /
 50 events trades a 4.41 ms block five times a second for a 2.28 ms block fifty times a
-second, which is *more* total blocking. A sweep intended to find the sweet spot was thrown
+second, which is _more_ total blocking. A sweep intended to find the sweet spot was thrown
 away when its control run drifted 10×; the knob remains untested and is unlikely to be worth
 testing.
 
