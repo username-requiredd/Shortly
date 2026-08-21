@@ -24,6 +24,7 @@ export {
   type UrlValidationOptions,
 } from './url';
 export { LOOKUP_CODE_PATTERN, isLookupCodeShape } from './code-shape';
+export { SecretBoxError, openSecret, parseEncryptionKey, sealSecret } from './secret-box';
 export {
   API_KEY_PATTERN,
   API_KEY_PREFIX,

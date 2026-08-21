@@ -18,6 +18,7 @@ import type {
 } from '@shortly/observability';
 import { trace } from '@shortly/observability';
 import { timingSafeEqual } from 'node:crypto';
+import type { SecureContext } from 'node:tls';
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { gonePage, notFoundPage, passwordPage, prefersHtml } from './pages';
@@ -118,6 +119,16 @@ export interface RedirectDeps {
     /** Hands one event to the same producer buffer `emitClick` writes to. */
     emit: (event: RawClickEvent) => void;
   };
+  /**
+   * Answers an ACME HTTP-01 challenge, or null if this token is not one we published.
+   *
+   * The API creates the order and computes the key authorization, but it cannot serve it:
+   * the CA connects to the *hostname*, and the hostname resolves here. Undefined leaves the
+   * route unregistered, which is the right state for a deployment with no custom domains.
+   */
+  acmeChallenge?: (token: string) => Promise<string | null>;
+  /** Reports what certificates this instance is holding. Undefined leaves the route off. */
+  certStats?: () => unknown;
   rateLimiter: LocalRateLimiter;
   metrics: HotPathMetrics;
   /** Serves /metrics. `refreshBridged` runs first; see the route. */
@@ -135,7 +146,33 @@ export interface RedirectDeps {
   now?: () => number;
 }
 
-export function buildServer(deps: RedirectDeps): FastifyInstance {
+export interface BuildOptions {
+  /**
+   * Passed straight to Fastify to start a TLS-terminating instance instead of a plain one.
+   *
+   * The routes are identical either way, which is the point: `main.ts` calls `buildServer`
+   * twice with the same deps, once for `:8080` and once for `:8443`, so there is no
+   * possibility of the two listeners disagreeing about what a redirect does. The
+   * alternative — one server and a separate proxy — would put a second implementation of
+   * the hot path in front of the measured one.
+   */
+  https?: HttpsOptions;
+}
+
+/**
+ * The subset of `tls.SecureContextOptions` this service actually sets. `SNICallback` is the
+ * one that matters: it is what picks a certificate per hostname at handshake time.
+ */
+export interface HttpsOptions {
+  key?: string | Buffer;
+  cert?: string | Buffer;
+  SNICallback?: (
+    servername: string,
+    callback: (error: Error | null, context?: SecureContext) => void,
+  ) => void;
+}
+
+export function buildServer(deps: RedirectDeps, options: BuildOptions = {}): FastifyInstance {
   const {
     resolve,
     consumeClick,
@@ -144,6 +181,8 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
     stats,
     emitClick,
     acceptClicks,
+    acmeChallenge,
+    certStats,
     rateLimiter,
     metrics,
     registry,
@@ -156,11 +195,16 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
     now = () => Date.now(),
   } = deps;
 
+  // The cast is load-bearing rather than lazy: Fastify's instance type is generic over the
+  // underlying server, so the https variant is FastifyInstance<https.Server> and the plain
+  // one FastifyInstance<http.Server>. Every route below is identical across both, and
+  // threading two generics through this file to express that would obscure it.
   const server = Fastify({
     // No framework logger at all — request logging is the SampledLogger's job, in the
     // onResponse hook. (`disableRequestLogging` used to be set alongside this; with
     // `logger: false` it was already a no-op, and Fastify 5 deprecates it.)
     logger: false,
+    ...(options.https === undefined ? {} : { https: options.https }),
     // Configured, not hard-coded, and defaulting to trusting nothing. An unvalidated
     // X-Forwarded-For is attacker-controlled: a client can claim any address, which both
     // poisons geo data and makes the per-IP rate limit trivially bypassable. Behind an
@@ -199,6 +243,8 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
     '/metrics',
     '/internal/cache-stats',
     '/internal/clicks',
+    '/internal/cert-stats',
+    '/.well-known/acme-challenge/:token',
   ]);
 
   server.addHook('onRequest', (request, _reply, done) => {
@@ -280,6 +326,38 @@ export function buildServer(deps: RedirectDeps): FastifyInstance {
   });
 
   server.get('/internal/cache-stats', () => stats());
+
+  if (certStats !== undefined) {
+    server.get('/internal/cert-stats', () => certStats());
+  }
+
+  if (acmeChallenge !== undefined) {
+    /**
+     * The ACME HTTP-01 challenge response.
+     *
+     * Deliberately plain: no rate limiting, no shape validation beyond the token being a
+     * path segment, and served over HTTP rather than HTTPS. All three are required by
+     * RFC 8555 §8.3 — this endpoint exists to be fetched by a CA that has no credentials,
+     * over a connection that cannot be TLS because the certificate it is validating does
+     * not exist yet.
+     *
+     * The response is the key authorization and nothing else: no trailing newline, and
+     * `text/plain` per the RFC. A JSON wrapper or a pretty error page here fails validation
+     * in a way whose error message names the domain rather than the payload.
+     */
+    server.get<{ Params: { token: string } }>(
+      '/.well-known/acme-challenge/:token',
+      async (request, reply) => {
+        const keyAuthorization = await acmeChallenge(request.params.token);
+
+        if (keyAuthorization === null) {
+          return reply.status(404).type('text/plain; charset=utf-8').send('not found');
+        }
+
+        return reply.type('text/plain; charset=utf-8').send(keyAuthorization);
+      },
+    );
+  }
 
   if (acceptClicks !== undefined) {
     /**

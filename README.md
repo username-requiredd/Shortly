@@ -4,11 +4,13 @@ A Bitly-class link shortener, built to demonstrate three things with evidence ra
 adjectives: **layered caching**, a **measured redirect hot path**, and a **schema that
 stays fast at 50M+ click rows**.
 
-> **Status: Phases 0–7 complete, plus Phase 8a — an edge redirect on Workers KV.** The rule
-> for this repo: if a number is not in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with
-> hardware, method, and a reproducible script in [`bench/`](bench/), it does not appear here.
-> That rule is why Phase 8a ships an edge redirect and **no origin-vs-edge latency figure** —
-> the comparison measures distance, and this laptop has none to measure. See
+> **Status: Phases 0–8 complete** — 8a an edge redirect on Workers KV, 8b custom domains with
+> certificates issued over ACME.
+>
+> The rule for this repo: if a number is not in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+> with hardware, method, and a reproducible script in [`bench/`](bench/), it does not appear
+> here. That rule is why 8a ships a working edge redirect and **no origin-vs-edge latency
+> figure** — that comparison measures distance, and this laptop has none to measure. See
 > [`PLAN.md`](PLAN.md) for the full plan, the target table, and an honest list of what was
 > missed.
 
@@ -454,6 +456,42 @@ and the bundler resolve that dependency to different builds, so the suite was ex
 code path the real Worker never runs. Running the artifact is not the same as running the
 tests.
 
+## Custom domains, with certificates that issue themselves
+
+A customer points `links.theirbrand.com` here and their short links resolve over HTTPS with a
+publicly trusted certificate that renews itself. Two control checks, in a load-bearing order:
+
+1. **A DNS TXT record** under `_shortly-challenge.<hostname>`, verified with a real lookup.
+2. **An ACME HTTP-01 challenge**, answered by the redirect service — because the hostname
+   resolves there, not to the API.
+
+The order matters. The CA's challenge proves that whoever serves content at that name
+consented, and once the name points here, that is _us_. The TXT record is the only step
+establishing the customer's right to the name before anyone is asked to certify it. Drop it
+and someone registers `links.somebody-elses-bank.com` and is handed a certificate for it.
+
+Certificate private keys are sealed with AES-256-GCM before they touch Postgres, and the
+redirect service picks the certificate per connection by SNI. The renewal sweep runs 30 days
+out against a 90-day lifetime, which is what makes it **allowed to fail** — four weeks of
+retries means a CA outage is a non-event rather than an outage.
+
+It is verified against a real CA. `docker compose --profile domains up -d` starts
+[Pebble](deploy/pebble/README.md), Let's Encrypt's own test server, and
+`tools/domain-e2e.ps1` drives registration → DNS → ACME → HTTPS. It asserts both inverses,
+which is the part that makes a green run mean anything: verification must **fail** before the
+TXT record exists, and the certificate must be **rejected** by a client that does not trust
+the CA.
+
+```
+PASS  refused: no TXT records at _shortly-challenge.links.example.test
+PASS  certificate issued, expires 2026-11-19T09:49:23.000Z
+PASS  302 over HTTPS, certificate issued by Pebble Intermediate CA 5725b1
+PASS  rejected by a client that does not trust Pebble, as it must be
+```
+
+Details, and an honest list of what a real deployment needs that this rig does not prove, in
+[docs/custom-domains.md](docs/custom-domains.md).
+
 ## Quickstart
 
 Requires **Node 22**, **pnpm 9**, and **Docker**. Node 22 is not advisory: `wrangler` refuses
@@ -552,6 +590,8 @@ credentials, and links back to the shortener itself are all refused.
 | `pnpm edge:publish`                                         | Project link payloads from Postgres into the local Workers KV |
 | `pnpm edge:dev`                                             | Run the edge Worker on workerd at `:8787`                     |
 | `pnpm bench:edge`                                           | Edge-vs-origin status parity and decision mix                 |
+| `pnpm domains:e2e`                                          | Custom domain: registration -> DNS -> ACME -> HTTPS           |
+| `pnpm bloom:check` / `pnpm bloom:backfill`                  | Find and repair live codes missing from the Bloom filter      |
 | `pnpm lint` / `pnpm typecheck` / `pnpm build` / `pnpm test` | What CI runs                                                  |
 | `pnpm format`                                               | Write Prettier formatting                                     |
 

@@ -21,9 +21,12 @@ import {
   createRegistry,
   currentTraceHeaders,
 } from '@shortly/observability';
+import { parseEncryptionKey } from '@shortly/core';
 import { parseEnv, parseTrustProxy } from './config';
+import { CertStore } from './cert-store';
 import { LinkRepository, createPool } from './link-repository';
 import { buildServer } from './server';
+import type { RedirectDeps } from './server';
 
 async function bootstrap(): Promise<void> {
   const env = parseEnv(process.env);
@@ -197,7 +200,38 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  const server = buildServer({
+  // Custom domains (Phase 8b). Everything here is inert unless CUSTOM_DOMAINS_ENABLED.
+  let certStore: CertStore | null = null;
+
+  if (env.CUSTOM_DOMAINS_ENABLED) {
+    if (env.CERT_ENCRYPTION_KEY === undefined) {
+      // Refused rather than defaulted. Starting a TLS listener that cannot open any
+      // certificate would present a broken HTTPS endpoint, which is worse than no endpoint.
+      throw new Error('CUSTOM_DOMAINS_ENABLED=true requires CERT_ENCRYPTION_KEY');
+    }
+
+    certStore = new CertStore({
+      pool,
+      encryptionKey: parseEncryptionKey(env.CERT_ENCRYPTION_KEY),
+      refreshIntervalMs: env.CERT_REFRESH_INTERVAL_MS,
+      onError: log,
+    });
+
+    try {
+      const loaded = await certStore.refresh();
+      log(`loaded ${loaded} custom-domain certificate(s)`);
+    } catch (error) {
+      log(`initial certificate load failed: ${describe(error)}`);
+    }
+
+    certStore.start();
+  }
+
+  // Annotated rather than inferred. These deps used to be an inline argument to
+  // buildServer, which typed the callbacks contextually; hoisting them into a binding so
+  // both listeners can share one object loses that, and every arrow below silently becomes
+  // (any) => ... without this.
+  const deps: RedirectDeps = {
     metrics,
     registry,
     refreshBridged,
@@ -249,10 +283,78 @@ async function bootstrap(): Promise<void> {
     },
     passwordSecret: env.PASSWORD_COOKIE_SECRET,
     passwordTtlSeconds: env.PASSWORD_COOKIE_TTL_SECONDS,
-  });
+    // Registered whenever Redis is reachable, not only when custom domains are on: the CA
+    // fetches this over plain HTTP on the domain being certified, and the certificate does
+    // not exist yet at that point, so it has to work before TLS does.
+    ...(redis === null
+      ? {}
+      : {
+          acmeChallenge: async (token: string) => {
+            try {
+              return await redis.get(`acme:http-01:${token}`);
+            } catch (error) {
+              log(`acme challenge lookup failed: ${describe(error)}`);
+              return null;
+            }
+          },
+        }),
+    ...(certStore === null ? {} : { certStats: () => certStore?.summary() }),
+  };
+
+  const server = buildServer(deps);
 
   await server.listen({ port: env.REDIRECT_PORT, host: '0.0.0.0' });
   process.stdout.write(`redirect listening on :${env.REDIRECT_PORT} (${env.NODE_ENV})\n`);
+
+  /**
+   * A second instance, same routes, terminating TLS and choosing the certificate by SNI.
+   *
+   * It only starts when at least one certificate is loaded. Node needs a default secure
+   * context for a connection that offers no SNI or an unknown name, and there is nothing
+   * sensible to use for that until a real certificate exists — a self-signed placeholder
+   * would mean the listener answers with a certificate no client will accept, which reads
+   * as "TLS is broken" rather than "no domains are configured yet". Adding the first custom
+   * domain therefore needs a restart; every subsequent one, and every renewal, is picked up
+   * by CertStore's refresh with no restart at all.
+   */
+  let tlsServer: ReturnType<typeof buildServer> | null = null;
+
+  const defaultPair = certStore?.defaultPair();
+
+  if (certStore !== null && defaultPair !== undefined) {
+    const store = certStore;
+    const fallback = store.hostnames[0] as string;
+
+    tlsServer = buildServer(deps, {
+      https: {
+        // Node needs a default pair for a connection that offers no SNI; SNICallback then
+        // overrides it for every connection that does.
+        cert: defaultPair.cert,
+        key: defaultPair.key,
+        SNICallback: (servername, callback) => {
+          const context = store.contextFor(servername);
+          if (context === undefined) {
+            // Refused rather than answered with the wrong certificate. A browser shown a
+            // mismatched name produces a security warning, which is a worse failure than a
+            // clean handshake rejection.
+            callback(new Error(`no certificate for ${servername}`));
+            return;
+          }
+          callback(null, context);
+        },
+      },
+    });
+
+    await tlsServer.listen({ port: env.REDIRECT_TLS_PORT, host: '0.0.0.0' });
+    process.stdout.write(
+      `redirect TLS listening on :${env.REDIRECT_TLS_PORT} for ${store.size} domain(s), ` +
+        `default context ${fallback}\n`,
+    );
+  } else if (certStore !== null) {
+    process.stdout.write(
+      'custom domains enabled but no certificates are issued yet; TLS listener not started\n',
+    );
+  }
 
   let shuttingDown = false;
 
@@ -268,7 +370,13 @@ async function bootstrap(): Promise<void> {
         //   1. stop accepting requests, so no new events are created,
         //   2. drain the buffer into Kafka and wait for the acks,
         //   3. only then tear down the connections.
+        //
+        // Both listeners close before the drain, not just the plain one: a redirect served
+        // over TLS emits a click exactly like any other, so leaving :8443 accepting would
+        // let new events arrive into a buffer that is already being drained.
         await server.close();
+        await tlsServer?.close();
+        certStore?.stop();
 
         if (clicks !== null) {
           // Drains the buffer, waits for the worker to acknowledge every batch, and only

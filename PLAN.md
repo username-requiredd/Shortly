@@ -37,22 +37,22 @@ exist until the Prometheus work lands.
 
 ## 1. Decisions locked
 
-| #   | Decision                     | Choice                                                                                                                                                                                              |
-| --- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Project name / package scope | `shortly`, packages are `@shortly/*`                                                                                                                                                                |
-| D2  | Prometheus metric prefix     | `shortly_*` (deviates from brief §18's `snip_*` — follows from D1)                                                                                                                                  |
-| D3  | Existing Nest scaffold       | Absorbed into `apps/api`; `package-lock.json` deleted, pnpm adopted                                                                                                                                 |
-| D4  | Dev runtime                  | Node 22 on the Windows host, infra in Docker. Benchmarks run fully containerised                                                                                                                    |
-| D5  | Kubernetes                   | Real `kind` cluster in Phase 7, manifests actually applied and screenshotted                                                                                                                        |
-| D6  | Cloud deploy                 | None. Local + kind only                                                                                                                                                                             |
-| D7  | Queue                        | Kafka via Redpanda. Chosen for **RAM footprint** (no JVM), not "no ZooKeeper" — Kafka 4.x is KRaft-only and single-process too                                                                      |
-| D8  | Analytics store              | Postgres rollups only. ClickHouse gets a "why we didn't" ADR, not an implementation                                                                                                                 |
-| D9  | Multi-tenancy                | Single-user. `links.user_id` is the entire tenancy model. No teams, members, or roles                                                                                                               |
-| D10 | Custom domains               | Schema now (`domains` table + nullable `links.domain_id`), implementation deferred indefinitely                                                                                                     |
-| D11 | Auth                         | `@node-rs/argon2` + `jose`, rolled in NestJS. **Not Lucia** (deprecated/sunset as a library), **not Auth.js** (Next-centric; the auth authority must be the API, which also serves API-key clients) |
-| D12 | Benchmark harness            | k6 as a container on the compose network. Never from the Windows host — Docker Desktop's port-forwarding proxy inflates latency and caps throughput                                                 |
-| D13 | k6 executor                  | `constant-arrival-rate` for all latency scenarios. `constant-vus` closes the loop on the SUT and produces systematically optimistic p99s (coordinated omission)                                     |
-| D14 | Benchmark isolation          | Every §2 target is measured as an isolated scenario, one at a time. Stated explicitly in BENCHMARKS.md                                                                                              |
+| #   | Decision                     | Choice                                                                                                                                                                                                                          |
+| --- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Project name / package scope | `shortly`, packages are `@shortly/*`                                                                                                                                                                                            |
+| D2  | Prometheus metric prefix     | `shortly_*` (deviates from brief §18's `snip_*` — follows from D1)                                                                                                                                                              |
+| D3  | Existing Nest scaffold       | Absorbed into `apps/api`; `package-lock.json` deleted, pnpm adopted                                                                                                                                                             |
+| D4  | Dev runtime                  | Node 22 on the Windows host, infra in Docker. Benchmarks run fully containerised                                                                                                                                                |
+| D5  | Kubernetes                   | Real `kind` cluster in Phase 7, manifests actually applied and screenshotted                                                                                                                                                    |
+| D6  | Cloud deploy                 | None. Local + kind only                                                                                                                                                                                                         |
+| D7  | Queue                        | Kafka via Redpanda. Chosen for **RAM footprint** (no JVM), not "no ZooKeeper" — Kafka 4.x is KRaft-only and single-process too                                                                                                  |
+| D8  | Analytics store              | Postgres rollups only. ClickHouse gets a "why we didn't" ADR, not an implementation                                                                                                                                             |
+| D9  | Multi-tenancy                | Single-user. `links.user_id` is the entire tenancy model. No teams, members, or roles                                                                                                                                           |
+| D10 | Custom domains               | ~~Schema now, implementation deferred indefinitely~~ — **built in 8b**: DNS TXT ownership, ACME HTTP-01 issuance, sealed keys, SNI. `links.domain_id` is still unused; host-scoped resolution is written up in 8b and not built |
+| D11 | Auth                         | `@node-rs/argon2` + `jose`, rolled in NestJS. **Not Lucia** (deprecated/sunset as a library), **not Auth.js** (Next-centric; the auth authority must be the API, which also serves API-key clients)                             |
+| D12 | Benchmark harness            | k6 as a container on the compose network. Never from the Windows host — Docker Desktop's port-forwarding proxy inflates latency and caps throughput                                                                             |
+| D13 | k6 executor                  | `constant-arrival-rate` for all latency scenarios. `constant-vus` closes the loop on the SUT and produces systematically optimistic p99s (coordinated omission)                                                                 |
+| D14 | Benchmark isolation          | Every §2 target is measured as an isolated scenario, one at a time. Stated explicitly in BENCHMARKS.md                                                                                                                          |
 
 ## 2. Hardware and the recalibrated target table
 
@@ -1258,14 +1258,100 @@ own, and neither is improved by being rushed alongside the other.
   which can enter a Worker bundle. Drift is caught at the boundary — the origin validates
   every reported click against the real zod schema.
 
-### Phase 8b — Custom domains with automated SSL (not started)
+### Phase 8b — Custom domains with automated SSL ✅
 
-- [ ] `domains` CRUD and DNS TXT ownership verification (schema exists from D10)
-- [ ] Full ACME issuance against a local test CA (Pebble or step-ca in compose), covering
-      order → challenge → finalize → storage → renewal
-- [ ] SNI-based certificate selection on the redirect service
-- [ ] Host-based link resolution through `links.domain_id`
-- [ ] ADR, and an amendment to D10, which currently reads "deferred indefinitely"
+- [x] `domains` CRUD and DNS TXT ownership verification, against a real resolver
+- [x] Full ACME issuance against **Pebble**, Let's Encrypt's own test CA, in compose:
+      account → order → HTTP-01 → CSR → finalize → sealed storage
+- [x] HTTP-01 challenge answered by the **redirect** service, since that is what the
+      hostname resolves to
+- [x] Certificate private keys sealed at rest (AES-256-GCM, `@shortly/core` secret-box)
+- [x] SNI-based certificate selection on the redirect service, on a second listener
+- [x] Renewal sweep, 30 days before expiry, designed to be allowed to fail
+- [x] [ADR 0016](docs/adr/0016-custom-domain-certificates-over-acme.md),
+      [docs/custom-domains.md](docs/custom-domains.md), threat-model entry
+- [x] `tools/domain-e2e.ps1` — the whole flow, including both inverse checks
+- [ ] **Host-based link resolution through `links.domain_id` — not built.** See below
+
+**Verified:**
+
+| Check                       | Result                                                                 |
+| --------------------------- | ---------------------------------------------------------------------- |
+| Tests                       | **448 pass** (was 384; +41 domains/ACME, +17 secret-box, +6 challenge) |
+| Ownership check fails first | refused with no TXT record, and with a non-matching one                |
+| Ownership check then passes | real `resolveTxt` against a real DNS server                            |
+| Certificate issued          | by Pebble, **valid to 2026-11-19**, chain of 2                         |
+| HTTPS redirect              | **302 over TLS**, SNI-selected, chain verified against the CA root     |
+| Inverse check               | client without the CA root **refused** (`UNABLE_TO_GET_ISSUER_CERT`)   |
+| 53M click rows              | intact across the migration                                            |
+
+**Deviations and caveats:**
+
+- **`prisma migrate dev` would have deleted 53 million click rows, and nothing stopped it.**
+  `schema.prisma` describes the control plane only; `click_events` and all seven rollup
+  tables are raw-SQL RANGE partitions. `migrate dev` diffs the schema against the live
+  database, sees eight tables it does not know, and emits `DROP TABLE` for each. It printed
+  the warning and then refused only because the shell was non-interactive — a TTY would have
+  prompted, and "yes" is the reflex. The migration is hand-written and the reason is a
+  comment at the top of it, but **the footgun is still armed for anyone who runs
+  `pnpm db:migrate`**.
+- **Host-based resolution was scoped out after the design was worked through, not skipped.**
+  The naive implementation — composite `domainId:code` cache keys — is actively wrong here:
+  the Bloom filter holds bare short codes, so a composite key would miss, `definitelyAbsent`
+  would treat that as authoritative, and every custom-domain link would 404. That is exactly
+  the failure 8a spent the session diagnosing. The correct design is a `domainId` field on
+  the cached payload compared in the handler, which needs an `ENVELOPE_VERSION` bump, a
+  change to the KV publisher and the edge Worker, and an API surface for attaching a link to
+  a domain. It is a slice of its own and it is written up rather than half-built. Until it
+  exists, **a custom domain serves the same global code space as the default host** — a
+  legitimate product choice, but a choice, and `links.domain_id` remains unused.
+- **Running the e2e a second time found a bug the first run could not.** Pebble keeps ACME
+  accounts in memory, so restarting it invalidated the stored `accountUrl` and every
+  subsequent issuance failed with `Account ... not found` — permanently, with no path back.
+  This is not only a rig artifact: a real CA can deactivate an account and produce the same
+  dead end. `issue()` now detects an unknown account, drops the stored URL and re-registers
+  **with the same key** — deliberately keeping the key, because it is the only thing that can
+  revoke certificates already issued. Matched on both Pebble's plain message and the RFC's
+  `accountDoesNotExist`, since CAs send different ones.
+- **acme-client's pre-flight challenge check is disabled.** It fetches the challenge URL
+  itself before asking the CA, testing whether _this process_ can reach the hostname — the
+  wrong question, since the API is in a different network position from the CA. It hung the
+  first issuance outright: the API resolves through Docker's embedded DNS, which knows
+  nothing of the test domain, so the pre-check timed out while Pebble could resolve it fine
+  and had not even been asked to validate. Reasoning in ADR 0016.
+- **The first custom domain needs a restart of the redirect service.** Node needs a default
+  secure context for connections with no SNI, and there is nothing sensible to use before a
+  certificate exists; a self-signed placeholder would present a certificate no client
+  accepts. Later domains and all renewals are picked up live by the cert store's refresh.
+- **Pebble has two unrelated trust anchors and I used the wrong one first.**
+  `pebble.minica.pem` signs Pebble's own ACME endpoint; the certificates it _issues_ chain to
+  a root it regenerates on every start, fetched from `:15000/roots/0`. Verifying against the
+  committed file failed with `unable to get local issuer certificate` on a perfectly valid
+  certificate. Documented in `deploy/pebble/README.md` because it is a genuinely confusing
+  distinction.
+- **The e2e verifies TLS with Node, not curl.** Windows curl is built against Schannel, which
+  rejects any chain whose revocation status it cannot determine, and Pebble publishes neither
+  OCSP nor a CRL. `--ssl-revoke-best-effort` would have weakened the exact check the test
+  exists to make, so `tools/https-probe.mjs` does it with the same TLS stack the service uses.
+- **HTTP-01 is validated on port 8080 here, and must be port 80 in reality.** Pebble makes it
+  configurable so a test rig need not bind 80. The rig therefore proves the client, the
+  challenge plumbing, the CSR and the storage; it does not prove the deployment can answer on
+  `:80`, because nothing here is asked to.
+- **No latency number is published for the TLS path.** It would be a handshake cost on one
+  laptop against a CA that issues instantly, and the interesting question — what TLS
+  termination costs at the tail under load — needs a rig this hardware has already been shown
+  not to provide.
+- **A PowerShell round-trip corrupted three source files mid-session.**
+  `Get-Content -Raw | Set-Content -Encoding utf8` added BOMs and turned every em dash into
+  mojibake — the exact trap `ci.yml`'s encoding check exists for, walked into while doing a
+  rename. Caught by checking the bytes rather than by the tests, which passed throughout.
+- **`2>&1` on a native command made an error rather than suppressing one.** `docker compose
+restart` writes progress to stderr even on success, which is fatal under
+  `$ErrorActionPreference = 'Stop'`; redirecting it made it worse, because PowerShell 5.1
+  wraps each redirected stderr line in a `NativeCommandError` and so manufactures the
+  terminating error the redirect was meant to avoid. Dropping to `Continue` around the call
+  is what actually works. This is the seventh instance of the PowerShell stderr trap in this
+  project, and the first where the attempted fix was the cause.
 
 ### Descoped
 
@@ -1292,6 +1378,7 @@ own, and neither is improved by being rushed alongside the other.
 | 0013 | prometheus-adapter for HPA metrics, not KEDA        | 7c             |
 | 0014 | Click producer encodes and sends on a worker thread | 7d follow-up   |
 | 0015 | Edge answers the happy path from Workers KV         | 8a             |
+| 0016 | Custom domain certificates over ACME (HTTP-01)      | 8b             |
 
 ## Risk register
 

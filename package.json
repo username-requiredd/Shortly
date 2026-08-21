@@ -28,6 +28,7 @@
     "seed": "pnpm --filter @shortly/db seed:links",
     "seed:bulk": "pnpm --filter @shortly/db seed:bulk",
     "dlq:replay": "node tools/dlq-replay.mjs",
+    "domains:e2e": "dotenv -e .env -- powershell -NoProfile -File tools/domain-e2e.ps1",
     "bloom:check": "dotenv -e .env -- node tools/bloom-backfill.mjs",
     "bloom:backfill": "dotenv -e .env -- node tools/bloom-backfill.mjs --commit",
     "edge:dev": "pnpm --filter @shortly/edge dev",

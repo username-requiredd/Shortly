@@ -19,6 +19,7 @@
     "@shortly/core": "workspace:*",
     "@shortly/db": "workspace:*",
     "@shortly/observability": "workspace:*",
+    "acme-client": "^5.4.0",
     "fastify": "^5.2.1",
     "ioredis": "^5.4.2",
     "minio": "^8.0.7",

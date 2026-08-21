@@ -363,6 +363,82 @@ describe('redirect server', () => {
     });
   });
 
+  describe('the ACME http-01 challenge', () => {
+    const TOKEN = 'IlirfxKKXZLBSmIiSXfXo6cJHUvVEQZmpEmuRHwLCXY';
+    const KEY_AUTH = `${TOKEN}.9jg46WB3rR_AHD-EBXdN7cBkH1WOu0tA3M9fm21mqTI`;
+
+    it('is not registered when no challenge source is wired', async () => {
+      // A deployment with no custom domains should not advertise an ACME endpoint.
+      server = build();
+
+      const response = await server.inject({
+        method: 'GET',
+        url: `/.well-known/acme-challenge/${TOKEN}`,
+      });
+
+      expect(response.statusCode).toBe(404);
+    });
+
+    it('serves the key authorization as bare text/plain', async () => {
+      // RFC 8555 wants the key authorization and nothing else. A JSON wrapper or a trailing
+      // newline fails validation, and the CA's error names the domain rather than the body,
+      // so this is worth pinning.
+      server = build({ acmeChallenge: jest.fn().mockResolvedValue(KEY_AUTH) });
+
+      const response = await server.inject({
+        method: 'GET',
+        url: `/.well-known/acme-challenge/${TOKEN}`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.body).toBe(KEY_AUTH);
+      expect(response.headers['content-type']).toMatch(/^text\/plain/);
+    });
+
+    it('passes the token through unchanged', async () => {
+      const acmeChallenge = jest.fn().mockResolvedValue(KEY_AUTH);
+      server = build({ acmeChallenge });
+
+      await server.inject({ method: 'GET', url: `/.well-known/acme-challenge/${TOKEN}` });
+
+      expect(acmeChallenge).toHaveBeenCalledWith(TOKEN);
+    });
+
+    it('404s a token it did not publish', async () => {
+      server = build({ acmeChallenge: jest.fn().mockResolvedValue(null) });
+
+      const response = await server.inject({
+        method: 'GET',
+        url: '/.well-known/acme-challenge/not-a-real-token',
+      });
+
+      expect(response.statusCode).toBe(404);
+    });
+
+    it('is not mistaken for a short code', async () => {
+      // `.well-known` contains a dot, so the code route's shape check rejects it anyway —
+      // but route ordering, not luck, is what should decide this. If the code route ever
+      // won, every challenge would 404 and issuance would fail with a message about the
+      // domain.
+      const resolve = resolves(activeLink);
+      server = build({ resolve, acmeChallenge: jest.fn().mockResolvedValue(KEY_AUTH) });
+
+      await server.inject({ method: 'GET', url: `/.well-known/acme-challenge/${TOKEN}` });
+
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it('records nothing in the redirect histogram', async () => {
+      // In UNMEASURED for the same reason /internal/clicks is: it has no outcome label that
+      // means anything, and it would otherwise land as outcome="error".
+      server = build({ acmeChallenge: jest.fn().mockResolvedValue(KEY_AUTH) });
+
+      await server.inject({ method: 'GET', url: `/.well-known/acme-challenge/${TOKEN}` });
+
+      expect(await observed('error', 'none')).toBe(0);
+    });
+  });
+
   describe('expiry, all three mechanisms, all from the cached payload', () => {
     it('410s a deactivated link rather than 404', async () => {
       server = build({ resolve: resolves({ ...activeLink, isActive: false }) });

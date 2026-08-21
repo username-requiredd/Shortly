@@ -120,17 +120,74 @@ model Link {
 }
 
 model Domain {
-  id          String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
-  hostname    String    @unique
+  id String @id @default(dbgenerated("uuidv7()")) @db.Uuid
+
+  // Case-insensitive, unlike links.short_code. Hostnames are case-insensitive by RFC 4343,
+  // so `Links.Example.Com` and `links.example.com` are the same name and must not be two
+  // rows -- otherwise two users could each "own" one spelling of one domain. Stored
+  // lowercased as well; citext is the belt to that braces.
+  hostname String @unique @db.Citext
+
   userId      String    @map("user_id") @db.Uuid
   verifiedAt  DateTime? @map("verified_at") @db.Timestamptz(3)
   dnsTxtToken String    @map("dns_txt_token")
   sslStatus   SslStatus @default(PENDING) @map("ssl_status")
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
 
+  // --- Certificate, issued over ACME (Phase 8b) ---
+
+  // The full chain, leaf first. Public by definition -- it is sent to every client in the
+  // TLS handshake -- so it is stored as-is.
+  certPem String? @map("cert_pem")
+
+  // The matching private key, sealed with CERT_ENCRYPTION_KEY (AES-256-GCM, see
+  // @shortly/core secret-box). Never stored in the clear: a TLS private key in a plain
+  // column is a key in every backup, every replica and every pg_dump anyone ever took.
+  certKeySealed String? @map("cert_key_sealed")
+
+  certIssuedAt DateTime? @map("cert_issued_at") @db.Timestamptz(3)
+
+  // The leaf's notAfter, read back out of the issued certificate rather than computed from
+  // an assumed lifetime. Renewal scans this column, so believing a guess here would mean
+  // renewing on a schedule that has nothing to do with when the certificate actually dies.
+  certNotAfter DateTime? @map("cert_not_after") @db.Timestamptz(3)
+
+  // Why the last issuance attempt failed, in the operator's words rather than a stack
+  // trace. Null once an attempt succeeds.
+  lastError     String?   @map("last_error")
+  lastAttemptAt DateTime? @map("last_attempt_at") @db.Timestamptz(3)
+
   user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
   links Link[]
 
   @@index([userId])
+  // The renewal sweep's only query: find certificates expiring inside the window. Partial,
+  // because a domain with no certificate is never a renewal candidate and there is no
+  // reason to carry those rows in the index.
+  @@index([certNotAfter], map: "domains_cert_not_after_idx")
   @@map("domains")
+}
+
+/// One ACME account per directory URL.
+///
+/// Keyed by the directory rather than being a singleton so that moving between a staging
+/// CA, a production CA and the local Pebble does not silently reuse an account key that the
+/// new CA has never seen -- which fails in a way that reads as "ACME is broken" rather than
+/// "that account does not exist here".
+model AcmeAccount {
+  id String @id @default(dbgenerated("uuidv7()")) @db.Uuid
+
+  directoryUrl String @unique @map("directory_url")
+
+  /// The account key, sealed exactly like a certificate key. Whoever holds it can revoke
+  /// every certificate this deployment has ever issued.
+  accountKeySealed String @map("account_key_sealed")
+
+  /// The account URL the CA assigned. Held so the client can reuse the registration instead
+  /// of creating a new account on every issuance.
+  accountUrl String? @map("account_url")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("acme_accounts")
 }

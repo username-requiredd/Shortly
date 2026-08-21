@@ -118,6 +118,40 @@ const envSchema = z.object({
   ),
 
   /**
+   * Serve HTTPS for custom domains, picking the certificate by SNI (Phase 8b).
+   *
+   * Off by default. With it off nothing about this service changes: no TLS listener is
+   * started, no certificate is read, and the plain HTTP path is byte-for-byte what Phase 8a
+   * measured.
+   */
+  CUSTOM_DOMAINS_ENABLED: z
+    .string()
+    .default('false')
+    .transform((value) => value === 'true'),
+
+  REDIRECT_TLS_PORT: z.coerce.number().int().min(1).max(65535).default(8443),
+
+  /**
+   * Opens the certificate private keys the API sealed. Must be byte-identical to the API's
+   * CERT_ENCRYPTION_KEY or every certificate fails to load and the TLS listener starts with
+   * nothing to serve.
+   */
+  CERT_ENCRYPTION_KEY: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().optional(),
+  ),
+
+  /**
+   * How often the SNI cache re-reads certificates from Postgres.
+   *
+   * This is what makes a renewal take effect without restarting the service: the API writes
+   * the new certificate, and within one interval every redirect instance is serving it.
+   * Sixty seconds is far below any renewal urgency and costs one small query per instance
+   * per minute.
+   */
+  CERT_REFRESH_INTERVAL_MS: z.coerce.number().int().min(1_000).default(60_000),
+
+  /**
    * Write one redirect log line in every N.
    *
    * The default is not a compromise between "some logging" and "not too much": at the

@@ -333,8 +333,18 @@ services:
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.05}
       # One log line per thousand redirects. See config.ts for why this is not 1.
       REDIRECT_LOG_SAMPLE_EVERY: ${REDIRECT_LOG_SAMPLE_EVERY:-1000}
+      # Custom domains (Phase 8b). All three are unset by default, which leaves the TLS
+      # listener unstarted and the service behaving exactly as it did in Phase 8a.
+      #
+      # CERT_ENCRYPTION_KEY must match the API's: it seals the certificate private keys the
+      # API writes and this service reads. 32 bytes of base64, no default -- a key compiled
+      # into a repository is a published key.
+      REDIRECT_TLS_PORT: ${REDIRECT_TLS_PORT:-8443}
+      CUSTOM_DOMAINS_ENABLED: ${CUSTOM_DOMAINS_ENABLED:-false}
+      CERT_ENCRYPTION_KEY: ${CERT_ENCRYPTION_KEY:-}
     ports:
       - '${REDIRECT_PORT:-8080}:8080'
+      - '${REDIRECT_TLS_PORT:-8443}:8443'
     depends_on:
       postgres:
         condition: service_healthy
@@ -379,6 +389,22 @@ services:
       # ratio is affordable â€” and an analytics query is exactly the kind of request you
       # want a trace for when it is slow.
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_API_TRACES_SAMPLER_ARG:-0.5}
+      # Custom domains (Phase 8b). With ACME_DIRECTORY_URL unset the domains module still
+      # serves CRUD and DNS ownership verification, but issuance is refused rather than
+      # attempted -- there is no CA to talk to.
+      ACME_DIRECTORY_URL: ${ACME_DIRECTORY_URL:-}
+      ACME_CONTACT_EMAIL: ${ACME_CONTACT_EMAIL:-}
+      CERT_ENCRYPTION_KEY: ${CERT_ENCRYPTION_KEY:-}
+      # Where the ownership TXT lookup is sent. Unset means the container's own resolver,
+      # which is correct for real domains; the local rig points it at pebble-challtestsrv so
+      # a made-up hostname can publish a real TXT record.
+      DNS_RESOLVER: ${DNS_RESOLVER:-}
+      # Trusts Pebble's test CA, and nothing else changes. This is the same mechanism used
+      # for a private enterprise CA in production; the file is a public test root whose key
+      # ships in the public Pebble image, so it is not a secret.
+      NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS:-}
+    volumes:
+      - ./deploy/pebble/pebble.minica.pem:/etc/ssl/pebble.minica.pem:ro
     ports:
       - '${API_PORT:-3000}:3000'
     depends_on:
@@ -516,6 +542,73 @@ services:
     depends_on:
       redirect:
         condition: service_healthy
+
+  # A real ACME certificate authority, on this network (Phase 8b).
+  #
+  #   docker compose --profile domains up -d
+  #
+  # Pebble is Let's Encrypt's own test CA. It is deliberately awkward — rotating
+  # intermediates, randomised chain order, injected retry-afters — because a client that
+  # works against it is not relying on one CA's accidental regularities. See
+  # deploy/pebble/README.md, including why httpPort is 8080 here and must be 80 in reality.
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:latest
+    container_name: shortly-pebble
+    profiles: ['domains']
+    command: [
+        '-config',
+        '/pebble-config.json',
+        # Without this, Pebble resolves challenge hostnames with the container's own
+        # resolver and a made-up name like links.example.test goes nowhere.
+        '-dnsserver',
+        'challtestsrv:8053',
+      ]
+    environment:
+      # Skip the randomised 0-15s validation sleeps. The delays are there to catch clients
+      # that assume validation is instant; ours polls, and the e2e run should not take a
+      # minute to prove it.
+      PEBBLE_VA_NOSLEEP: '1'
+    volumes:
+      - ./deploy/pebble/pebble-config.json:/pebble-config.json:ro
+    ports:
+      - '${PEBBLE_PORT:-14000}:14000'
+      - '${PEBBLE_MANAGEMENT_PORT:-15000}:15000'
+    depends_on:
+      - challtestsrv
+
+  # DNS for the rig. Serves the A records that let Pebble reach the redirect service for a
+  # hostname nobody owns, and the TXT records the API checks for domain ownership.
+  #
+  # HTTP-01 and TLS-ALPN-01 responders are switched off with empty addresses on purpose:
+  # answering challenges here would defeat the point, which is that our own redirect service
+  # answers them.
+  challtestsrv:
+    image: ghcr.io/letsencrypt/pebble-challtestsrv:latest
+    container_name: shortly-challtestsrv
+    profiles: ['domains']
+    command: [
+        '-management',
+        ':8055',
+        # The DNS listener. Note it is -dnsserver, not -dns01: the -NN01 flags are the
+        # challenge responders, which are exactly what must stay off here.
+        '-dnsserver',
+        ':8053',
+        '-http01',
+        '',
+        '-https01',
+        '',
+        '-tlsalpn01',
+        '',
+        # No catch-all answer. Only hostnames a test explicitly registers resolve, so a
+        # typo in a test surfaces as NXDOMAIN rather than as a silently wrong address.
+        '-defaultIPv4',
+        '',
+        '-defaultIPv6',
+        '',
+      ]
+    ports:
+      - '${CHALLTESTSRV_PORT:-8055}:8055'
+      - '${CHALLTESTSRV_DNS_PORT:-8053}:8053/udp'
 
 volumes:
   pgdata:

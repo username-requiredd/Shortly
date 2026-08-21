@@ -151,6 +151,23 @@ only postinstall script in the tree is `@shortly/db`'s `prisma generate`. No `--
 enforcement, and no dependency scanning beyond what GitHub does by default — an unmitigated
 gap.
 
+**TLS private keys for custom domains (Phase 8b).** `domains.cert_key_sealed` and
+`acme_accounts.account_key_sealed` hold private key material. Both are sealed with
+AES-256-GCM under `CERT_ENCRYPTION_KEY` rather than stored in the clear, which is what stops
+a TLS private key living in every backup, every replica and every `pg_dump`. The ACME account
+key is the more valuable of the two: whoever holds it can revoke every certificate this
+deployment has issued.
+
+_Not mitigated:_ the key encryption key is an environment variable. **Anything that can read
+the process environment can read every certificate private key**, so this narrows a database
+compromise, not a host compromise. A real deployment puts the KEK in a KMS and gives the
+application a decrypt call rather than the key — the code boundary for that already exists
+(`@shortly/core`'s secret-box is the only thing that touches key material), but nothing here
+implements it.
+
+The certificate _chains_ are stored unsealed, deliberately: they are transmitted to every
+client in every TLS handshake and are not secret.
+
 ### 2.7 The runtime
 
 _Mitigated:_ the three pipeline containers run as UID 1000 with `readOnlyRootFilesystem`,
